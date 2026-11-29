@@ -64,3 +64,60 @@ release or general PR workflows.
 There is no evidence-based driver change for that port in this patch. The blue
 `lan1` has no cable carrier in the captured device, so physical FE forwarding
 and sustained 2.5G throughput remain unverified.
+
+## Wireless Client and EPON feedback (November 2026)
+
+The saved netifd configuration in `logs/wifi-native-uci-after-acl.txt` uses a
+`platform/soc/...` radio path. LuCI only recognized the shorter `soc/...` key,
+so Join Network could leave the AP on the radio selected for Client. The native
+driver accepts only one of AP, STA and mesh per radio. Patch 116 lets both path
+forms reach the existing replace-on-join behavior; use the other radio for the
+downstream AP. `test_luci_feedback.py` passes the RPC backend's capability map
+to the actual JavaScript guard. Association and DHCP were not tested on air.
+
+[Issue #25](https://github.com/LeoooChen/PonWRT-TYFZA1/issues/25) reports TCP
+stalls with hardware offload enabled and LCP negotiation failures with it off.
+Two error paths were reproduced by running the driver code with injected faults:
+
+- A single failed hardware flow deletion used to retry synchronously on every
+  unrelated statistics request. With cleanup left to the existing worker,
+  1,024 such requests trigger no delete retries. Other flows can still be
+  retired; the failed flow keeps its cookie and hardware resources.
+- During EPON offload disable, NI cleanup can fail after the PON classifier has
+  already selected the CPU. An LLID change then used to route that slot back to
+  FE. The classifier now tracks its destination independently of NI ownership.
+  A partial table write is also retried on normal MPCP refresh once the hardware
+  is idle; both business banks are repaired without changing the OAM rows.
+  `test_pon_pdc_map.py` exercises both failures in asymmetric 10G EPON mode.
+  `test_pon_data_path.py` checks VLAN 10 LCP Configure-Request and Ack bytes at
+  the software transmit and receive endpoints.
+
+These tests do not establish that a hardware timeout occurred on the reported
+line, or reproduce the watchdog reset. For a remaining LCP stall, compare the
+direction of Configure-Request/Ack on `pon0.10` with the PON `fe` and `pdc`
+status and `pon0` carrier at the same instant, before toggling offload. No PPP
+authentication data is needed. Software flow offload can be tested independently
+with `flow_offloading=1` and `flow_offloading_hw=0`.
+
+## IPv4 IPTV on VLAN 42 (issue #22)
+
+[Issue #22](https://github.com/LeoooChen/PonWRT-TYFZA1/issues/22) reports a
+picture breaking up only when the TYFZA1 terminates the optical line. In the
+GPON family, the OLT can assign different groups to additional downstream GEMs
+through the G.988 Class 281 IPv4 address table. Previously the ONU acknowledged
+the table but programmed only the primary GEM. The table now uses the GEM and
+secondary key for replacements and deletions. The additional GEMs inherit the
+service VLAN policy; only the assigned IPv4 ranges pass, including inside PPPoE.
+Range-only edits do not reprogram the optical hardware or cycle data carrier.
+Install the OMCI daemon and kernel from the same build for this feature.
+
+The OMCI/kernel tests exercise standard and extended table updates, and the FE
+test checks that learned PPPoE bridge forwarding cannot bypass group admission.
+The packet test sends IGMP reports upstream and checks RTP sequence and MPEG-TS
+payload on VLAN 42 for both IPoE and PPPoE. These are driver tests, not an optical
+line or rtp2httpd playback test. On a GPON-family line, check the affected
+channel's group in `cat /sys/bus/platform/devices/4f5500000.pon/data_path`.
+If the channel still breaks up, compare the RTP sequence on its ingress device
+(`pon0.42` for IPoE, the IPTV PPP interface for PPPoE) with rtp2httpd's input.
+LAN bridge snooping alone cannot recover packets already missing there. The
+report does not identify the optical protocol; EPON does not use this OMCI table.
