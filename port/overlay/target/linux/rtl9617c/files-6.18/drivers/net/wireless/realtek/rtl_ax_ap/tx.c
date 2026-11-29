@@ -3,11 +3,14 @@
 #include <linux/bitmap.h>
 #include <linux/average.h>
 #include <linux/dma-mapping.h>
+#include <linux/mempool.h>
 #include <linux/pci.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
+#include <net/dst.h>
 #include <net/mac80211.h>
 #include <linux/rtl9617c-wifi.h>
 #include "receive.h"
@@ -20,8 +23,9 @@
 #include "pe_probe.h"
 #include "pe-tx-code.h"
 #include "ni-state.h"
+#include "port0.h"
 
-#define RTL_AX_TX_ENTRIES 256
+#define RTL_AX_TX_REQ_STOP (RTL_AX_TX_REQ_ENTRIES - 32)
 #define RTL_AX_TX_PAGES RTL_AX_NI_ID_END
 static int ni_test_remove(struct rtl_ax_tx *tx);
 static void pe_event_release(struct rtl_ax_tx *tx);
@@ -36,7 +40,7 @@ static const u8 rtl_ax_tx_channels[RTL_AX_TX_RINGS] = { 0, 1, 2, 3, 8, 9 };
 static const u16 rtl_ax_tx_indices[RTL_AX_TX_RINGS] = { 0x1058, 0x105c, 0x1060, 0x1064, 0x1078, 0x107c };
 
 struct rtl_ax_tx_mapping {
-	struct scatterlist sg[RTL_AX_TX_WP_ADDRESS_MAX];
+	struct scatterlist sg[RTL_AX_TX_MAX_DMA_SEGMENTS + 1];
 	unsigned int count, dma_count;
 };
 
@@ -61,6 +65,7 @@ struct rtl_ax_tx {
 	bool pe_active;
 	u32 pe_command;
 	unsigned int pe_producer;
+	unsigned int pe_consumer_cached;
 	struct ieee80211_hw *hw;
 	struct rtl_ax_rx *rx;
 	void (*peer_ready)(void *context);
@@ -85,13 +90,15 @@ struct rtl_ax_tx {
 	u8 last_eth[14];
 	dma_addr_t ring_dma, pages_dma, headers_dma;
 	struct rtl_ax_tx_slot slots[RTL_AX_TX_ENTRIES];
+	mempool_t *mappings;
 	DECLARE_BITMAP(pending, RTL_AX_TX_ENTRIES);
 	unsigned int producer[RTL_AX_TX_RINGS];
 	unsigned int wd_producer[RTL_AX_TX_RINGS];
 	u64 submitted_ring[RTL_AX_TX_RINGS], completed_ring[RTL_AX_TX_RINGS];
 	bool running, paused, dfs_blocked;
 	bool checksum_enabled;
-	bool queues_stopped, queues_paused;
+	bool queues_stopped, queues_paused, credit_wake;
+	struct delayed_work credit_poll;
 	unsigned int occupied;
 	u64 queue_stops, queue_wakes;
 	u64 ampdu_submitted, ampdu_completed;
@@ -107,6 +114,52 @@ struct rtl_ax_tx {
 	u64 fast_xmit;
 	u64 scatter_packets, scatter_segments, amsdu_packets, linearized_packets;
 };
+
+static unsigned int rtl_ax_tx_req_used(struct rtl_ax_tx *tx, bool refresh)
+{
+	unsigned int used = (tx->pe_producer - tx->pe_consumer_cached) & RTL_AX_TX_REQ_MASK;
+
+	if (refresh || used >= RTL_AX_TX_REQ_STOP - 1) {
+		tx->pe_consumer_cached = get_unaligned_le32(tx->pe.memory + PE_PROBE_MAILBOX + 36);
+		used = (tx->pe_producer - tx->pe_consumer_cached) & RTL_AX_TX_REQ_MASK;
+	}
+	return used;
+}
+
+static void rtl_ax_tx_wake_check(struct rtl_ax_tx *tx)
+{
+	if (!tx->queues_stopped || !tx->running || tx->queues_paused || !tx->hw ||
+	    tx->occupied > RTL_AX_TX_ENTRIES - 128 ||
+	    (tx->pe_active && rtl_ax_tx_req_used(tx, true) > RTL_AX_TX_REQ_ENTRIES / 2))
+		return;
+	tx->queues_stopped = false;
+	tx->queue_wakes++;
+	WRITE_ONCE(tx->credit_wake, true);
+	ieee80211_wake_queues(tx->hw);
+}
+
+static void rtl_ax_tx_credit_poll(struct work_struct *work)
+{
+	struct rtl_ax_tx *tx = container_of(to_delayed_work(work), struct rtl_ax_tx, credit_poll);
+	unsigned long flags;
+
+	spin_lock_irqsave(&tx->lock, flags);
+	rtl_ax_tx_wake_check(tx);
+	if (tx->queues_stopped && tx->running && !tx->queues_paused)
+		schedule_delayed_work(&tx->credit_poll, 1);
+	spin_unlock_irqrestore(&tx->lock, flags);
+}
+
+static void rtl_ax_tx_stop_for_credit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw)
+{
+	if (tx->queues_stopped)
+		return;
+	tx->queues_stopped = true;
+	tx->queue_stops++;
+	ieee80211_stop_queues(hw);
+	if (tx->pe_active)
+		schedule_delayed_work(&tx->credit_poll, 1);
+}
 
 struct device *rtl_ax_tx_dma_device(struct rtl_ax_tx *tx) { return tx->dma_device; }
 void rtl_ax_tx_bind_rx(struct rtl_ax_tx *tx, struct rtl_ax_rx *rx) { tx->rx = rx; }
@@ -201,12 +254,20 @@ struct rtl_ax_tx *rtl_ax_tx_prepare(struct pci_dev *pdev, const struct rtl_ax_io
 	tx = kzalloc(sizeof(*tx), GFP_KERNEL);
 	if (!tx)
 		return ERR_PTR(-ENOMEM);
+	/* A completion can retire an ID before returning its mapping. */
+	tx->mappings = mempool_create_kmalloc_pool(RTL_AX_TX_ENTRIES + num_possible_cpus(),
+						 sizeof(struct rtl_ax_tx_mapping));
+	if (!tx->mappings) {
+		kfree(tx);
+		return ERR_PTR(-ENOMEM);
+	}
 	tx->pdev = pdev;
 	tx->dma_device = &pdev->dev;
 	init_waitqueue_head(&tx->key_flush_wait);
 	ni_state_init(tx);
 	tx->io = io;
 	spin_lock_init(&tx->lock);
+	INIT_DELAYED_WORK(&tx->credit_poll, rtl_ax_tx_credit_poll);
 	{
 		ret = pe_probe_alloc(&tx->pe, pdev->device == 0xc852 ? 0 : 1, 1);
 		if (ret) goto release;
@@ -333,6 +394,11 @@ void rtl_ax_tx_dfs_block(struct rtl_ax_tx *tx, bool blocked)
 	spin_unlock_irqrestore(&tx->lock, flags);
 }
 
+bool rtl_ax_tx_running(const struct rtl_ax_tx *tx)
+{
+	return READ_ONCE(tx->running);
+}
+
 void rtl_ax_tx_open(struct rtl_ax_tx *tx)
 {
 	const struct rtl_ax_io *io = tx->io;
@@ -350,62 +416,112 @@ void rtl_ax_tx_open(struct rtl_ax_tx *tx)
 		put_unaligned_le32(tx->pe_command | 1, tx->pe.memory + PE_PROBE_MAILBOX + 12);
 		dma_wmb();
 	}
-	if (tx->queues_stopped && tx->occupied <=
-	    (RTL_AX_TX_ENTRIES / 2)) {
-		tx->queues_stopped = false;
-		tx->queue_wakes++;
-	}
-	if (tx->hw && !tx->queues_stopped)
+	if (tx->queues_stopped) {
+		rtl_ax_tx_wake_check(tx);
+		if (tx->queues_stopped && tx->pe_active)
+			schedule_delayed_work(&tx->credit_poll, 1);
+	} else if (tx->hw) {
 		ieee80211_wake_queues(tx->hw);
+	}
 	spin_unlock_irqrestore(&tx->lock, flags);
 	rtl_ax_rx_pe_open(tx->rx);
+}
+
+bool rtl_ax_tx_take_credit_wake(struct rtl_ax_tx *tx)
+{
+	return xchg(&tx->credit_wake, false);
+}
+
+bool rtl_ax_tx_credit_wake_pending(const struct rtl_ax_tx *tx)
+{
+	return READ_ONCE(tx->credit_wake);
 }
 
 static void rtl_ax_tx_unmap(struct rtl_ax_tx *tx, const struct rtl_ax_tx_slot *slot)
 {
 	if (slot->mapping) {
 		dma_unmap_sg(&tx->pdev->dev, slot->mapping->sg, slot->mapping->count, DMA_TO_DEVICE);
-		kfree(slot->mapping);
+		mempool_free(slot->mapping, tx->mappings);
 	} else
 		dma_unmap_single(&tx->pdev->dev, slot->dma, slot->bytes, DMA_TO_DEVICE);
 }
 
+static int rtl_ax_tx_sgvec(struct sk_buff *skb, struct scatterlist *sg, bool skip_first_head)
+{
+	const struct sk_buff *part = skb;
+	unsigned int count = 0;
+
+	do {
+		const struct skb_shared_info *shared = skb_shinfo(part);
+		unsigned int head = (part == skb && skip_first_head) ? 0 : skb_headlen(part);
+		unsigned int i;
+
+		/* mac80211 A-MSDUs have a flat list of subframes. Use the
+		 * generic traversal only when the fragment count fits the WP. */
+		if ((part != skb && shared->frag_list) ||
+		    count + !!head + shared->nr_frags > RTL_AX_TX_MAX_DMA_SEGMENTS) {
+			if (!skip_first_head && !skb_has_frag_list(skb) &&
+			    skb_shinfo(skb)->nr_frags <= RTL_AX_TX_MAX_DMA_SEGMENTS)
+				return skb_to_sgvec(skb, sg, 0, skb->len);
+			return -EMSGSIZE;
+		}
+		if (head)
+			sg_set_buf(&sg[count++], part->data, head);
+		for (i = 0; i < shared->nr_frags; i++) {
+			const skb_frag_t *frag = &shared->frags[i];
+			unsigned int length = skb_frag_size(frag);
+
+			if (length)
+				sg_set_page(&sg[count++], skb_frag_page(frag), length, skb_frag_off(frag));
+		}
+		part = part == skb ? shared->frag_list : part->next;
+	} while (part);
+
+	if (!count)
+		return -EMSGSIZE;
+	sg_mark_end(&sg[count - 1]);
+	return count;
+}
+
 static int rtl_ax_tx_map(struct rtl_ax_tx *tx, struct sk_buff *skb,
-	struct rtl_ax_tx_slot *slot, bool *linearized, bool separate_header)
+	struct rtl_ax_tx_slot *slot, bool *linearized, unsigned int max_addresses,
+	bool *inline_head)
 {
 	struct scatterlist *sg;
 	unsigned int i, addresses = 0;
 	int count, ret;
 
 	if (skb_is_nonlinear(skb)) {
-		slot->mapping = kmalloc(sizeof(*slot->mapping), GFP_ATOMIC);
+		slot->mapping = mempool_alloc_preallocated(tx->mappings);
 		if (!slot->mapping)
 			return -ENOMEM;
-		sg_init_table(slot->mapping->sg, RTL_AX_TX_WP_ADDRESS_MAX);
-		count = skb_to_sgvec(skb, slot->mapping->sg, 0, skb->len);
-		if (count > 0) {
+		sg_init_table(slot->mapping->sg, RTL_AX_TX_MAX_DMA_SEGMENTS + 1);
+		count = rtl_ax_tx_sgvec(skb, slot->mapping->sg, *inline_head);
+		if (count > 0 && count <= max_addresses) {
 			slot->mapping->count = count;
 			slot->mapping->dma_count = dma_map_sg(&tx->pdev->dev, slot->mapping->sg, count, DMA_TO_DEVICE);
 			if (!slot->mapping->dma_count) {
-				kfree(slot->mapping);
+				mempool_free(slot->mapping, tx->mappings);
 				slot->mapping = NULL;
 				return -ENOMEM;
 			}
 			for_each_sg(slot->mapping->sg, sg, slot->mapping->dma_count, i)
 				addresses += DIV_ROUND_UP(sg_dma_len(sg), RTL_AX_TX_WP_FRAGMENT_BYTES);
-			if (addresses <= RTL_AX_TX_WP_ADDRESS_MAX - separate_header)
+			if (slot->mapping->dma_count <= RTL_AX_TX_MAX_DMA_SEGMENTS &&
+			    addresses <= max_addresses)
 				return addresses;
 			rtl_ax_tx_unmap(tx, slot);
 		} else
-			kfree(slot->mapping);
+			mempool_free(slot->mapping, tx->mappings);
 		slot->mapping = NULL;
-		/* The fixed128-byte WP has ten address entries. Compact only an
-		 * skb whose fragment layout exceeds that hardware descriptor. */
+		*inline_head = false;
+		/* Coalesce only if the fragments exceed this descriptor's address space. */
 		ret = skb_linearize(skb);
 		if (ret)
 			return ret;
 		*linearized = true;
 	}
+	*inline_head = false;
 	slot->dma = dma_map_single(&tx->pdev->dev, skb->data, skb->len, DMA_TO_DEVICE);
 	if (dma_mapping_error(&tx->pdev->dev, slot->dma))
 		return -ENOMEM;
@@ -446,7 +562,7 @@ void rtl_ax_tx_peer_qos(struct rtl_ax_tx *tx, unsigned int macid, bool qos, unsi
 		memset(tx->pe.memory + RTL_AX_NI_PS_DONE + macid * 8, 0, 8);
 		put_unaligned_le32(0, tx->pe.memory + RTL_AX_NI_PS_VERSION + macid * 4);
 		tx->ni.ps_seen[0][macid] = tx->ni.ps_seen[1][macid] = 0;
-		tx->ni.ps_issued[macid] = false;
+		WRITE_ONCE(tx->ni.ps_issued[macid], false);
 		put_unaligned_le32(ps_timeout, tx->pe.memory + RTL_AX_NI_PS_TIMEOUT + macid * 4);
 		memset(tx->pe.memory + 0x18000 + macid * 32, 0, 32);
 		put_unaligned_le32(0, tx->pe.memory + 0xe200 + macid * 4);
@@ -584,7 +700,7 @@ void rtl_ax_tx_ps_release(struct rtl_ax_tx *tx, struct ieee80211_sta *sta,
 	put_unaligned_le32(uapsd | more_data << 1 | (u32)tids << 16, ps + 3);
 	dma_wmb();
 	put_unaligned_le32(generation, ps + 1);
-	tx->ni.ps_issued[macid] = true;
+	WRITE_ONCE(tx->ni.ps_issued[macid], true);
 	dma_wmb();
 	put_unaligned_le32(get_unaligned_le32(version) + 1, version);
 	tx->ps_releases++;
@@ -616,14 +732,55 @@ static bool rtl_ax_tx_raw_fw_rate(struct rtl_ax_tx *tx, struct sk_buff *skb,
 		(get_unaligned_le32(tx->pe.memory + 0xe200 + macid * 4) & BIT(17));
 }
 
+bool rtl_ax_tx_short_wd_enabled(struct rtl_ax_tx *tx)
+{
+	return tx->pe_active && !tx->checksum_enabled;
+}
+
+static int rtl_ax_tx_checksum_finish(struct sk_buff *skb)
+{
+	struct sk_buff *frags = skb_shinfo(skb)->frag_list, *part;
+	int ret = 0;
+
+	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+		if (frags) {
+			unsigned int frag_bytes = 0;
+
+			for (part = frags; part; part = part->next)
+				frag_bytes += part->len;
+			skb_shinfo(skb)->frag_list = NULL;
+			skb->len -= frag_bytes;
+			skb->data_len -= frag_bytes;
+			ret = skb_checksum_help(skb);
+			/* The helper may have moved shared page fragments into the head. */
+			skb->len += frag_bytes;
+			skb->data_len += frag_bytes;
+			skb_shinfo(skb)->frag_list = frags;
+		} else {
+			ret = skb_checksum_help(skb);
+		}
+		if (ret)
+			return ret;
+	}
+	for (part = frags; part; part = part->next) {
+		if (part->ip_summed == CHECKSUM_PARTIAL) {
+			ret = skb_checksum_help(part);
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
+}
+
 int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 	struct sk_buff *skb, unsigned int rate, unsigned int gi, unsigned int bandwidth, unsigned int macid,
-	unsigned int aggregate, unsigned int density)
+	unsigned int aggregate, unsigned int density, bool short_wd)
 {
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	struct ieee80211_hdr *header = (void *)skb->data;
 	static const u8 tid_indicators[] = { 0, 0, 1, 1, 0, 1, 0, 1 };
-	unsigned int id, next, addresses, length, ring, tid = 0, qsel;
+	unsigned int id, next, addresses, length, ring, tid = 0, qsel, max_addresses;
+	unsigned int req_used = 0;
 	unsigned long flags;
 	struct rtl_ax_tx_slot slot = {.skb = skb, .bytes = skb->len};
 	bool linearized = false;
@@ -633,8 +790,9 @@ int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 		!ieee80211_has_morefrags(header->frame_control) && !(le16_to_cpu(header->seq_ctrl) & 15);
 	unsigned int header_bytes = encap ? tx->peer_qos[macid] ? 26 : 24 : ieee80211_hdrlen(header->frame_control);
 	unsigned int packet_bytes = encap ? skb->len + header_bytes + 8 - 14 : skb->len;
-	u8 original_header[36];
-	unsigned int original_header_bytes = encap ? ETH_HLEN : pe_sequence ? header_bytes : 0;
+	bool inline_head;
+	u8 original_header[128];
+	unsigned int original_header_bytes;
 	unsigned int data_packets = 1;
 	bool data_frame = encap || ieee80211_is_data_present(header->frame_control);
 	if (!encap && ieee80211_is_data_qos(header->frame_control) &&
@@ -647,6 +805,15 @@ int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 	bool template_ready = false;
 	u64 begin = READ_ONCE(rtl_ax_datapath_profile) ? ktime_get_ns() : 0;
 	if (packet_bytes > 0x3fff) return -EMSGSIZE;
+	ret = rtl_ax_tx_checksum_finish(skb);
+	if (ret)
+		return ret;
+	header = (void *)skb->data;
+	inline_head = pe_sequence && skb_is_nonlinear(skb) &&
+		skb_headlen(skb) > header_bytes && skb_headlen(skb) <= 128 &&
+		(skb_shinfo(skb)->nr_frags || skb_has_frag_list(skb));
+	original_header_bytes = encap ? ETH_HLEN :
+		inline_head ? skb_headlen(skb) : pe_sequence ? header_bytes : 0;
 
 	if (!encap && (ieee80211_is_mgmt(header->frame_control) ||
 		      ieee80211_is_back_req(header->frame_control))) {
@@ -662,10 +829,19 @@ int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 		ring = rtl_ax_tx_dma_channel(tid, 0);
 		qsel = ring;
 	}
+	max_addresses = RTL_AX_TX_WP_ADDRESS_MAX - (encap || pe_sequence);
+	if (short_wd && pe_sequence && aggregate && !tid && packet_bytes > 2300 &&
+	    info->control.hw_key &&
+	    (info->control.hw_key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
+	    !(READ_ONCE(tx->peer_rates[macid]) & BIT(22)) &&
+	    rtl_ax_tx_raw_fw_rate(tx, skb, macid))
+		max_addresses = RTL_AX_TX_MAX_DMA_SEGMENTS;
 	if (original_header_bytes) memcpy(original_header, skb->data, original_header_bytes);
-	ret = rtl_ax_tx_map(tx, skb, &slot, &linearized, encap || pe_sequence);
+	ret = rtl_ax_tx_map(tx, skb, &slot, &linearized, max_addresses, &inline_head);
 	if (ret < 0)
 		return ret;
+	if (!inline_head && pe_sequence)
+		original_header_bytes = header_bytes;
 	addresses = ret;
 	header = (void *)skb->data;
 	spin_lock_irqsave(&tx->lock, flags);
@@ -682,10 +858,11 @@ int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 		tx->wmm_dropped++; ret = -ENOSPC; goto unmap;
 	}
 	id = find_first_zero_bit(tx->pending, RTL_AX_TX_ENTRIES);
-	next = (tx->producer[ring] + 1) & (RTL_AX_TX_ENTRIES - 1);
-	/* Every RPQ release follows consumption of its TXBD. The shared WP
-	 * credit limit stops all queues at224, before any256-entry ring fills. */
-	if (id == RTL_AX_TX_ENTRIES) {
+	next = (tx->producer[ring] + 1) & RTL_AX_TX_MASK;
+	if (tx->pe_active)
+		req_used = rtl_ax_tx_req_used(tx, false);
+	if (id == RTL_AX_TX_ENTRIES || req_used == RTL_AX_TX_REQ_MASK) {
+		rtl_ax_tx_stop_for_credit(tx, hw);
 		tx->full++;
 		ret = -ENOSPC;
 		goto unmap;
@@ -694,7 +871,7 @@ int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 	if (encap || ieee80211_is_data(header->frame_control))
 		rate |= tx->peer_rates[macid] & BIT(22);
 	if (tx->pe_active) {
-		u32 request[8 + RTL_AX_TX_WP_ADDRESS_MAX * 2];
+		u32 request[RTL_AX_TX_REQ_WORDS];
 		u32 *published = tx->pe.memory + 0x4000 + tx->pe_producer * 128;
 		unsigned int segments = slot.mapping ? slot.mapping->dma_count : 1;
 		u32 request_flags = (encap ? tid : ieee80211_is_ctl(header->frame_control) ? 0 : le16_to_cpu(header->seq_ctrl) >> 4) | tid_indicators[tid] << 12 |
@@ -721,7 +898,7 @@ int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 			tx->encrypted++;
 		}
 		request[0] = id;
-		request[1] = ring | tx->producer[ring] << 8 | next << 16;
+		request[1] = ring | tx->producer[ring] << 8 | next << 20;
 		request[2] = packet_bytes | header_bytes << 16 | segments << 24;
 		tx->pe_ethernet += encap;
 		request[3] = rate | gi << 12 | bandwidth << 16;
@@ -729,16 +906,22 @@ int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 		if (encap && (get_unaligned_le32(tx->pe.memory + 0xe200 + macid * 4) & BIT(17)))
 			request[3] |= BIT(20);
 		if (rtl_ax_tx_raw_fw_rate(tx, skb, macid))
-			request[3] = tx->peer_rates[macid] | BIT(20);
+			request[3] = (tx->peer_rates[macid] & ~GENMASK(31, 24)) | BIT(20);
+		if (inline_head)
+			request[3] |= original_header_bytes << 24;
 		slot.firmware_rate = !!(request[3] & BIT(20));
+		if (addresses + (encap || pe_sequence) > RTL_AX_TX_WP_ADDRESS_MAX)
+			request_flags |= RTL_AX_TX_REQ_SHORT_WD;
 		request[4] = request_flags; request[5] = aggregate | density << 8 | key |
 			(tx->peer_preload[macid] ? RTL_AX_TX_AGG_PRELOAD : 0);
 		request[6] = pn; request[7] = pn >> 32;
 		if (slot.mapping) {
 			struct scatterlist *sg; unsigned int i;
 			for_each_sg(slot.mapping->sg, sg, segments, i) {
-				request[8 + i * 2] = lower_32_bits(sg_dma_address(sg));
-				request[9 + i * 2] = sg_dma_len(sg);
+				unsigned int word = rtl_ax_tx_req_dma_word(i);
+
+				request[word] = lower_32_bits(sg_dma_address(sg));
+				request[word + 1] = sg_dma_len(sg);
 			}
 			tx->scatter_packets++; tx->scatter_segments += segments;
 		} else { request[8] = lower_32_bits(slot.dma); request[9] = skb->len; }
@@ -774,7 +957,7 @@ int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 			memcpy(tx->pe.memory + 0xe400 + macid * 8, header->addr1, ETH_ALEN);
 			template_ready = true;
 		}
-		memcpy(published, request, (8 + segments * 2) * sizeof(*request));
+		memcpy(published, request, rtl_ax_tx_req_words(segments) * sizeof(*request));
 	} else {
 	memset(page, 0, RTL_AX_TX_WP_BYTES);
 	if (slot.mapping) {
@@ -850,7 +1033,7 @@ int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 			const u8 *source = encap ? skb->data + 6 : amsdu ? skb->data + header_bytes + iv + 6 : header->addr3;
 			u16 protocol = get_unaligned_le16(skb->data + (encap ? 12 : header_bytes + iv + (amsdu ? 20 : 6)));
 			rtl_ax_traffic_flow_hit(tx->peer_flows[macid], get_unaligned_le32(source),
-				get_unaligned_le16(source + 4) | (u32)protocol << 16, (u32)(ktime_get_ns() / 1000), data_packets);
+				get_unaligned_le16(source + 4) | (u32)protocol << 16, ktime_get_ns() / 1000, data_packets);
 		}
 	}
 	tx->linearized_packets += linearized;
@@ -866,21 +1049,17 @@ int rtl_ax_tx_submit(struct rtl_ax_tx *tx, struct ieee80211_hw *hw,
 		memcpy(tx->last_words, page, sizeof(tx->last_words));
 		if (++tx->wd_producer[ring] == RTL_AX_TX_WD_PER_RING) tx->wd_producer[ring] = 0;
 	}
+	/* Timestamp before publishing ownership: completion may immediately free skb. */
+	skb_tx_timestamp(skb);
 	if (tx->pe_active) {
-		tx->pe_producer = (tx->pe_producer + 1) & 255;
-		put_unaligned_le32(tx->pe_producer, tx->pe.memory + PE_PROBE_MAILBOX + 32);
+		tx->pe_producer = (tx->pe_producer + 1) & RTL_AX_TX_REQ_MASK;
+		/* PE polls this index: publish the complete request and header first. */
 		dma_wmb();
+		put_unaligned_le32(tx->pe_producer, tx->pe.memory + PE_PROBE_MAILBOX + 32);
 	} else
 		tx->io->write16(tx->io->ctx, rtl_ax_tx_indices[ring], next);
-	/* ARM request IDs are shared by all six rings but independent of NI
-	 * owners and hardware tags. Leave 32 slots for in-flight submitters.
-	 * The old PE limit96 stalls before the factory121-report batch fills.
-	 * RPQ release owns the matching wake after half the pool is free. */
-	if (tx->occupied >= (RTL_AX_TX_ENTRIES - 32) && !tx->queues_stopped) {
-		tx->queues_stopped = true;
-		tx->queue_stops++;
-		ieee80211_stop_queues(hw);
-	}
+	if (tx->occupied >= RTL_AX_TX_ENTRIES - 32 || req_used + 1 >= RTL_AX_TX_REQ_STOP)
+		rtl_ax_tx_stop_for_credit(tx, hw);
 	spin_unlock_irqrestore(&tx->lock, flags);
 	if (READ_ONCE(tx->peer_asleep[macid])) ni_route_sleep(tx, macid);
 	if ((encap || template_ready) && tx->pe_active && tx->peer_ready && !READ_ONCE(tx->peer_offloaded[macid]))
@@ -894,7 +1073,7 @@ unmap:
 
 static void rtl_ax_tx_pe_complete(struct rtl_ax_tx *tx, unsigned int id, unsigned int status)
 {
-	unsigned int member = id - 256;
+	unsigned int member = id - RTL_AX_NI_ID_BASE;
 
 	void *entry = tx->pe.memory + RTL_AX_NI_OWNERS + member * 8;
 	u32 details = get_unaligned_le32(entry + 4);
@@ -913,12 +1092,59 @@ static void ni_ps_complete(struct rtl_ax_tx *tx, struct ieee80211_sta *sta,
 	tx->ps_eosp += ieee80211_sta_eosp_generation(sta, generation);
 	spin_lock_irqsave(&tx->lock, flags);
 	if (get_unaligned_le32(tx->pe.memory + 0xe800 + macid * 16 + 4) == generation)
-		tx->ni.ps_issued[macid] = false;
+		WRITE_ONCE(tx->ni.ps_issued[macid], false);
 	spin_unlock_irqrestore(&tx->lock, flags);
+}
+
+static void rtl_ax_tx_free_one_defer(struct sk_buff *skb)
+{
+	if (refcount_read(&skb->users) == 1 && !skb_cloned(skb) &&
+	    skb->fclone == SKB_FCLONE_UNAVAILABLE &&
+	    !skb_shinfo(skb)->nr_frags && !skb_has_frag_list(skb)) {
+		skb_dst_drop(skb);
+		skb_orphan(skb);
+		nf_reset_ct(skb);
+		skb_ext_reset(skb);
+		skb_attempt_defer_free(skb);
+		return;
+	}
+	dev_kfree_skb(skb);
+}
+
+static void rtl_ax_tx_free_defer_list(struct list_head *free_list)
+{
+	struct sk_buff *skb, *next;
+
+	list_for_each_entry_safe(skb, next, free_list, list) {
+		list_del_init(&skb->list);
+		if (refcount_read(&skb->users) == 1 && !skb_cloned(skb) &&
+		    skb->fclone == SKB_FCLONE_UNAVAILABLE && !skb_shinfo(skb)->nr_frags) {
+			struct sk_buff *sub = skb_shinfo(skb)->frag_list;
+
+			skb_shinfo(skb)->frag_list = NULL;
+			while (sub) {
+				struct sk_buff *sub_next = sub->next;
+
+				sub->next = NULL;
+				rtl_ax_tx_free_one_defer(sub);
+				sub = sub_next;
+			}
+			skb_dst_drop(skb);
+			skb_orphan(skb);
+			nf_reset_ct(skb);
+			skb_ext_reset(skb);
+			skb_attempt_defer_free(skb);
+			continue;
+		}
+		dev_kfree_skb(skb);
+	}
 }
 
 int rtl_ax_tx_report(struct rtl_ax_tx *tx, struct ieee80211_hw *hw, const struct rtl_ax_rx_packet *packet)
 {
+	LIST_HEAD(free_list);
+	struct ieee80211_sta *cached_sta = NULL;
+	unsigned int cached_macid = 0;
 	unsigned int offset;
 	unsigned long flags;
 
@@ -947,15 +1173,15 @@ int rtl_ax_tx_report(struct rtl_ax_tx *tx, struct ieee80211_hw *hw, const struct
 			id = get_unaligned_le32(tag_owner) - 1;
 			if (id >= RTL_AX_TX_PAGES) { tx->unmatched++; continue; }
 		}
-		if (packet->pe_completed && id >= 256 && id < RTL_AX_TX_PAGES) {
+		if (packet->pe_completed && id >= RTL_AX_NI_ID_BASE && id < RTL_AX_TX_PAGES) {
 			schedule_work(&tx->ni.ps_work);
 			continue;
 		}
-		if (tx->pe_active && id >= 256 && id < RTL_AX_TX_PAGES) {
-			void *owner = tx->pe.memory + RTL_AX_NI_OWNERS + (id - 256) * 8;
+		if (tx->pe_active && id >= RTL_AX_NI_ID_BASE && id < RTL_AX_TX_PAGES) {
+			void *owner = tx->pe.memory + RTL_AX_NI_OWNERS + (id - RTL_AX_NI_ID_BASE) * 8;
 			u32 meta = get_unaligned_le32(owner + 4);
-			u32 generation = get_unaligned_le32(tx->pe.memory + RTL_AX_NI_GENERATIONS + (id - 256) * 4);
-			u32 rate = get_unaligned_le32(tx->pe.memory + RTL_AX_NI_RATES + (id - 256) * 4);
+			u32 generation = get_unaligned_le32(tx->pe.memory + RTL_AX_NI_GENERATIONS + (id - RTL_AX_NI_ID_BASE) * 4);
+			u32 rate = get_unaligned_le32(tx->pe.memory + RTL_AX_NI_RATES + (id - RTL_AX_NI_ID_BASE) * 4);
 			unsigned int macid = (meta >> 8) & 127;
 			struct ieee80211_tx_info feedback = {.band = NL80211_BAND_5GHZ};
 			struct ieee80211_tx_status feedback_status = {.info = &feedback};
@@ -1020,15 +1246,13 @@ int rtl_ax_tx_report(struct rtl_ax_tx *tx, struct ieee80211_hw *hw, const struct
 		tx->completed_ring[ring]++;
 		tx->status_count[status]++;
 		tx->polluted += !!(report & BIT(31));
-		if (tx->queues_stopped && tx->running && !tx->queues_paused && tx->hw && tx->occupied <=
-		    (RTL_AX_TX_ENTRIES / 2)) {
-			tx->queues_stopped = false;
-			tx->queue_wakes++;
-			ieee80211_wake_queues(hw);
-		}
+		if (IEEE80211_SKB_CB(slot.skb)->flags & IEEE80211_TX_CTL_AMPDU)
+			tx->ampdu_completed++;
+		rtl_ax_tx_wake_check(tx);
 		spin_unlock_irqrestore(&tx->lock, flags);
 		if (READ_ONCE(tx->peer_asleep[slot.macid])) ni_route_sleep(tx, slot.macid);
-		wake_up_all(&tx->key_flush_wait);
+		if (wq_has_sleeper(&tx->key_flush_wait))
+			wake_up_all(&tx->key_flush_wait);
 		rtl_ax_tx_unmap(tx, &slot);
 		if (slot.pe_sequence)
 			((struct ieee80211_hdr *)slot.skb->data)->seq_ctrl = completed_sequence;
@@ -1049,20 +1273,33 @@ int rtl_ax_tx_report(struct rtl_ax_tx *tx, struct ieee80211_hw *hw, const struct
 			info->flags |= IEEE80211_TX_STAT_AMPDU;
 			info->status.ampdu_len = 1;
 			info->status.ampdu_ack_len = !!(info->flags & IEEE80211_TX_STAT_ACK);
-			spin_lock_irqsave(&tx->lock, flags);
-			tx->ampdu_completed++;
-			spin_unlock_irqrestore(&tx->lock, flags);
 		}
 		/* RPQ is dispatched by the same RX worker as received frames.
 		 * Pair its process-context delivery with ieee80211_rx_ni. */
-		if (info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {
-			struct ieee80211_tx_status status = {.skb = slot.skb, .info = info};
-			local_bh_disable(); rcu_read_lock();
-			status.sta = ieee80211_find_sta_by_ifaddr(hw, slot.skb->data, NULL);
-			ieee80211_tx_status_ext(hw, &status);
-			rcu_read_unlock(); local_bh_enable();
-		} else ieee80211_tx_status_ni(hw, slot.skb);
+		{
+			struct ieee80211_tx_status st = {
+				.skb = slot.skb,
+				.info = info,
+				.free_list = &free_list,
+			};
+			const u8 *peer_addr = (info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) ?
+				slot.skb->data : ((const struct ieee80211_hdr *)slot.skb->data)->addr1;
+
+			rcu_read_lock();
+			if (slot.macid && slot.macid == cached_macid) {
+				st.sta = cached_sta;
+			} else {
+				st.sta = ieee80211_find_sta_by_ifaddr(hw, peer_addr, NULL);
+				if (slot.macid) {
+					cached_macid = slot.macid;
+					cached_sta = st.sta;
+				}
+			}
+			ieee80211_tx_status_ext(hw, &st);
+			rcu_read_unlock();
+		}
 	}
+	rtl_ax_tx_free_defer_list(&free_list);
 	local_bh_enable();
 	return 0;
 }
@@ -1165,6 +1402,7 @@ int rtl_ax_tx_free(struct rtl_ax_tx *tx, struct ieee80211_hw *hw)
 
 	if (!tx)
 		return 0;
+	disable_delayed_work_sync(&tx->credit_poll);
 	ret = ni_test_remove(tx);
 	/* Unsubscribe ARM callbacks even when DMA allocations must stay owned. */
 	pe_event_release(tx);
@@ -1187,6 +1425,7 @@ int rtl_ax_tx_free(struct rtl_ax_tx *tx, struct ieee80211_hw *hw)
 		dma_free_coherent(tx->dma_device, RTL_AX_TX_RINGS * RTL_AX_TX_ENTRIES * 8, tx->ring, tx->ring_dma);
 	if (tx->pe.memory)
 		pe_probe_free(&tx->pe);
+	mempool_destroy(tx->mappings);
 	kfree(tx);
 	return 0;
 }
@@ -1220,15 +1459,22 @@ void rtl_ax_tx_ac_counters(struct rtl_ax_tx *tx, u32 packets[4])
 
 unsigned int rtl_ax_tx_peer_flows(struct rtl_ax_tx *tx, unsigned int macid)
 {
-	struct rtl_ax_traffic_flow flows[16];
+	struct rtl_ax_traffic_flow flows[16] = {};
 	unsigned long flags;
 	unsigned int active = 0;
+	u64 arm_now, pe_now = 0;
+
 	spin_lock_irqsave(&tx->lock, flags);
 	memcpy(flows, tx->peer_flows[macid], 8 * sizeof(*flows));
 	spin_unlock_irqrestore(&tx->lock, flags);
-	memset(flows + 8, 0, 8 * sizeof(*flows));
-	if (tx->pe_active)
+	arm_now = ktime_get_ns() / 1000;
+	if (tx->pe_active) {
 		memcpy(flows + 8, tx->pe.memory + RTL_AX_TX_PEER_FLOWS + macid * 256, 8 * sizeof(*flows));
+		pe_now = rtl_ax_port0_tsf(tx->io);
+	}
+	for (unsigned int i = 0; i < 16; i++)
+		if (flows[i].valid && rtl_ax_traffic_flow_age(&flows[i], i < 8 ? arm_now : pe_now) > 80000)
+			flows[i].valid = 0;
 	for (unsigned int i = 0; i < 16; i++) {
 		if (!flows[i].valid) continue;
 		for (unsigned int j = i + 1; j < 16; j++)
@@ -1240,9 +1486,11 @@ unsigned int rtl_ax_tx_peer_flows(struct rtl_ax_tx *tx, unsigned int macid)
 	return active;
 }
 
-u8 rtl_ax_tx_active_tids(struct rtl_ax_tx *tx, unsigned int macid)
+u32 rtl_ax_tx_ni_activity(struct rtl_ax_tx *tx, unsigned int macid, unsigned int tid)
 {
-	return get_unaligned_le32(tx->pe.memory + 0x17200 + macid * 4);
+	if (!tx->pe_active)
+		return 0;
+	return get_unaligned_le32(tx->pe.memory + RTL_AX_NI_TX_ACTIVITY + (macid * 8 + tid) * 4);
 }
 
 void rtl_ax_tx_wmm(struct rtl_ax_tx *tx, unsigned int quota)
@@ -1315,10 +1563,13 @@ int rtl_ax_tx_status(struct rtl_ax_tx *tx, char *out, size_t capacity)
 		tx->scatter_packets, tx->scatter_segments, tx->amsdu_packets, tx->linearized_packets);
 	if (tx->pe_active)
 		length += scnprintf(out + length, capacity - length,
-			"PE_TX_descriptors=%u PE_Cause=%08x PE_EPC=%08x PE_ETH_frames=%llu\n",
+			"PE_TX_descriptors=%u PE_Cause=%08x PE_EPC=%08x PE_BadVAddr=%08x PE_Status=%08x PE_fault=%u PE_ETH_frames=%llu\n",
 			get_unaligned_le32(tx->pe.memory + PE_PROBE_MAILBOX + 4),
 			get_unaligned_le32(pe_probe_engine_memory(&tx->pe) + PE_PROBE_MAILBOX + 20),
-			get_unaligned_le32(pe_probe_engine_memory(&tx->pe) + PE_PROBE_MAILBOX + 24), tx->pe_ethernet);
+			get_unaligned_le32(pe_probe_engine_memory(&tx->pe) + PE_PROBE_MAILBOX + 24),
+			get_unaligned_le32(pe_probe_engine_memory(&tx->pe) + PE_PROBE_MAILBOX + 28),
+			get_unaligned_le32(pe_probe_engine_memory(&tx->pe) + PE_PROBE_MAILBOX + 32),
+			get_unaligned_le32(pe_probe_engine_memory(&tx->pe) + PE_PROBE_MAILBOX + 36), tx->pe_ethernet);
 	for (i = 0; i < 8; i++)
 		length += scnprintf(out + length, capacity - length, "TX_status=%u count=%llu\n", i, tx->status_count[i]);
 	if (tx->pe_active && tx->pe_ethernet) {

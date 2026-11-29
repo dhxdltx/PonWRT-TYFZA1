@@ -4,6 +4,7 @@
  */
 #include <linux/module.h>
 #include <linux/netdevice.h>
+#include <linux/pci.h>
 #include <linux/etherdevice.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
@@ -25,6 +26,10 @@ static struct hrtimer timer;
 static u64 data_packets,control_packets,data_bytes,stops,wakes,doorbells;
 static u64 data_prepare_ns,payload_copy_ns;
 static bool pending, active;
+/* Fine-grained timing adds four clock reads to every generated packet. */
+static bool profile;
+module_param(profile,bool,0600);
+MODULE_PARM_DESC(profile,"Measure per-packet preparation and copy time (adds overhead)");
 static int init_error;
 static DEFINE_MUTEX(release_lock);
 module_param(init_error,int,0400);
@@ -46,10 +51,11 @@ static unsigned int room(void)
  unsigned int outstanding=(READ_ONCE(producer)-(readl(vp+0x1c)&1023))&1023;
  unsigned int available=61-min(61U,outstanding);
  if(eq_monitor){
-  /* Reserve space for the NI/FE pipeline and already submitted frames.
-   * This optional diagnostic throttles the source, not the PE datapath. */
+  /* The Wi-Fi EQ has2496 buffers, but a sleeping peer can queue2048.
+   * Stop before that smaller limit, retaining128 slots for NI/FE and
+   * the already submitted source descriptors. Throttle only this source. */
   unsigned int free=readl(eq_monitor+output_eq*16)&0x3fff;
-  unsigned int reserved=128+outstanding;
+  unsigned int reserved=(2496-2048)+128+outstanding;
   available=min(available,free>reserved?free-reserved:0);
  }
  return available;
@@ -65,6 +71,37 @@ static enum hrtimer_restart tick(struct hrtimer *unused)
  return HRTIMER_RESTART;
 }
 
+/* Match skb_checksum_help's input rules without copying every GSO segment
+ * into a second linear skb. Read the checksum from cached source data, then
+ * copy once to the NI slot and patch only its private checksum field. */
+static int copy_payload(struct sk_buff *skb, u8 *frame)
+{
+ unsigned int start=0,at=0;
+ __sum16 sum=0;
+ int ret;
+
+ if(!skb_frags_readable(skb))return -EFAULT;
+ if(skb->ip_summed==CHECKSUM_PARTIAL){
+  /* sendfile/splice pages can be modified outside this skb's ownership. */
+  if(skb_has_shared_frag(skb)){
+   ret=__skb_linearize(skb);
+   if(ret)return ret;
+  }
+  if(skb_checksum_start_offset(skb)<ETH_HLEN)return -EINVAL;
+  start=skb_checksum_start_offset(skb);
+  if(start>=skb_headlen(skb))return -EINVAL;
+  at=start+skb->csum_offset;
+  if(at+sizeof(sum)>skb_headlen(skb))return -EINVAL;
+  sum=csum_fold(skb_checksum(skb,start,skb->len-start,0));
+  if(!sum)sum=CSUM_MANGLED_0;
+ }
+ ret=skb_copy_bits(skb,ETH_HLEN,frame+22,skb->len-ETH_HLEN);
+ if(ret)return ret;
+ if(skb->ip_summed==CHECKSUM_PARTIAL)
+  put_unaligned(sum,(__sum16*)(frame+8+at));
+ return 0;
+}
+
 static netdev_tx_t transmit(struct sk_buff *skb,struct net_device *dev)
 {
  struct iphdr *ip=ip_hdr(skb);
@@ -72,7 +109,8 @@ static netdev_tx_t transmit(struct sk_buff *skb,struct net_device *dev)
  unsigned int slot,length,available;
  u16 source = 0, destination = 0;
  bool bulk = false;
- u64 begin,copy_begin;
+ u64 begin=0,copy_begin=0;
+ bool timing=READ_ONCE(profile);
 
  if(skb->protocol==htons(ETH_P_IP)) {
   if(!udp && ip->protocol==IPPROTO_TCP) {
@@ -93,11 +131,14 @@ static netdev_tx_t transmit(struct sk_buff *skb,struct net_device *dev)
   dev_queue_xmit(skb);
   return NETDEV_TX_OK;
  }
- if(skb->len<ETH_HLEN || skb->len>1506 || skb_is_gso(skb) ||
-    (skb->ip_summed==CHECKSUM_PARTIAL && skb_checksum_help(skb))) {
+ if(skb->len<ETH_HLEN || skb->len>1506 || skb_is_gso(skb)){
+  /* A failed tail must not strand an earlier deferred DMA prefix. */
+  if(pending){
+   dma_wmb();writel(producer,vp+0x18);writel(1,vp+0x68);doorbells++;pending=false;
+  }
   invalid_packets++;dev_kfree_skb_any(skb);return NETDEV_TX_OK;
  }
- begin=ktime_get_ns();
+ if(timing)begin=ktime_get_ns();
  available=room();
  if(!available){
   /* EQ pressure may stop a GSO batch before its final skb arrives. */
@@ -116,9 +157,15 @@ static netdev_tx_t transmit(struct sk_buff *skb,struct net_device *dev)
  put_unaligned_be16(0x1234,frame+16);
  put_unaligned_be16(skb->len-ETH_HLEN+2,frame+18);
  put_unaligned_be16(0x21,frame+20);
- copy_begin=ktime_get_ns();
- skb_copy_bits(skb,ETH_HLEN,frame+22,skb->len-ETH_HLEN);
- payload_copy_ns+=ktime_get_ns()-copy_begin;
+ if(timing)copy_begin=ktime_get_ns();
+ if(copy_payload(skb,frame)){
+  /* A failed tail must not strand an earlier deferred DMA prefix. */
+  if(pending){
+   dma_wmb();writel(producer,vp+0x18);writel(1,vp+0x68);doorbells++;pending=false;
+  }
+  invalid_packets++;dev_kfree_skb_any(skb);return NETDEV_TX_OK;
+ }
+ if(timing)payload_copy_ns+=ktime_get_ns()-copy_begin;
  put_unaligned_le32(0x81000001U|(7U<<25)|(length<<8),memory+slot*8+4);
  producer=(producer+1)&1023;
  pending=true;
@@ -130,7 +177,7 @@ static netdev_tx_t transmit(struct sk_buff *skb,struct net_device *dev)
  stream_packets[destination-55000]++;
  dev->stats.tx_packets++;dev->stats.tx_bytes+=skb->len;
  dev_consume_skb_any(skb);
- data_prepare_ns+=ktime_get_ns()-begin;
+ if(timing)data_prepare_ns+=ktime_get_ns()-begin;
  return NETDEV_TX_OK;
 }
 
@@ -153,9 +200,9 @@ static const struct net_device_ops operations={
 static int show_stats(char *buffer,const struct kernel_param *param)
 {
  return scnprintf(buffer,PAGE_SIZE,
-  "data_packets=%llu data_bytes=%llu control_packets=%llu invalid_packets=%llu stops=%llu wakes=%llu doorbells=%llu data_prepare_ns=%llu payload_copy_ns=%llu producer=%u consumer=%u room=%u stream_packets=%llu,%llu,%llu,%llu eq_backpressure=%u\n",
-  data_packets,data_bytes,control_packets,invalid_packets,stops,wakes,doorbells,data_prepare_ns,payload_copy_ns,producer,readl(vp+0x1c)&1023,room(),
-  stream_packets[0],stream_packets[1],stream_packets[2],stream_packets[3],eq_backpressure);
+  "profile=%u data_packets=%llu data_bytes=%llu control_packets=%llu invalid_packets=%llu stops=%llu wakes=%llu doorbells=%llu data_prepare_ns=%llu payload_copy_ns=%llu producer=%u consumer=%u room=%u stream_packets=%llu,%llu,%llu,%llu eq_backpressure=%u output_eq=%u\n",
+  READ_ONCE(profile),data_packets,data_bytes,control_packets,invalid_packets,stops,wakes,doorbells,data_prepare_ns,payload_copy_ns,producer,readl(vp+0x1c)&1023,room(),
+  stream_packets[0],stream_packets[1],stream_packets[2],stream_packets[3],eq_backpressure,output_eq);
 }
 static const struct kernel_param_ops stats_ops={.get=show_stats};
 module_param_cb(stats,&stats_ops,NULL,0400);
@@ -213,6 +260,24 @@ static int release_set(const char *value,const struct kernel_param *param)
 static const struct kernel_param_ops release_ops={.set=release_set};
 module_param_cb(release,&release_ops,NULL,0200);
 
+/* Match the radio driver's hardware-based PE slot assignment. Interface
+ * names are supplied by netifd and change after hot reloads. */
+static int radio_eq(const struct net_device *dev)
+{
+ const struct device *parent=dev->dev.parent;
+
+ for(;parent;parent=parent->parent){
+  if(dev_is_pci(parent)){
+   const struct pci_dev *pci=to_pci_dev(parent);
+   if(pci->vendor!=PCI_VENDOR_ID_REALTEK)return -EOPNOTSUPP;
+   if(pci->device==0xc852)return 6;
+   if(pci->device==0x0192)return 7;
+   return -EOPNOTSUPP;
+  }
+ }
+ return -EOPNOTSUPP;
+}
+
 static int __init initialize(void)
 {
  u32 status;
@@ -222,9 +287,9 @@ static int __init initialize(void)
  bridge=dev_get_by_name(&init_net,"br-lan");
  if(!lan || !radio || !bridge){ret=-ENODEV;goto put;}
  if(eq_backpressure){
-  if(!strcmp(output,"ap5"))output_eq=6;
-  else if(!strcmp(output,"ap2"))output_eq=7;
-  else {ret=-EINVAL;goto put;}
+  ret=radio_eq(radio);
+  if(ret<0)goto put;
+  output_eq=ret;
   eq_monitor=ioremap(0x4f43066dcULL,16*16);
   if(!eq_monitor){ret=-ENOMEM;goto put;}
  }
@@ -251,6 +316,10 @@ static int __init initialize(void)
  if(!feed){ret=-ENOMEM;goto retain;}
  strscpy(feed->name,"ponfeed%d",IFNAMSIZ);
  feed->netdev_ops=&operations;feed->mtu=1492;
+ /* Software GSO may retain fragments and partial checksums. This
+  * endpoint completes both in copy_payload; it never accepts GSO skbs. */
+ feed->features |= NETIF_F_SG | NETIF_F_HW_CSUM;
+ feed->hw_features |= NETIF_F_SG | NETIF_F_HW_CSUM;
  eth_hw_addr_set(feed,(const u8 *)"\x02\x55\x46\x50\x4f\x4e");
  hrtimer_setup(&timer,tick,CLOCK_MONOTONIC,HRTIMER_MODE_REL);
  ret=register_netdev(feed);

@@ -325,7 +325,7 @@ static void rtl_ax_rx_pe_drain(struct rtl_ax_rx *rx)
 {
 	u8 *mailbox = rx->rpq_memory + 0x2000;
 	u32 consumer = get_unaligned_le32(mailbox + 296);
-	u32 budget = 64;
+	u32 budget = 256;
 
 	while (budget-- && consumer != get_unaligned_le32(mailbox + 292)) {
 		struct rtl_ax_rx_packet packet = {.pe_completed = true};
@@ -348,11 +348,25 @@ static void rtl_ax_rx_pe_deliver(struct rtl_ax_rx *rx, unsigned int work)
 	struct rtl_ax_rx_buffer payload = queue->payloads[item & ~RTL_AX_RX_WORK_OLD];
 	dma_addr_t dma = payload.dma;
 	u8 *buffer = payload.data;
+	unsigned int synced = dma_get_cache_alignment(), written;
 	int ret;
 
 	rtl_ax_rx_uplink_sync(rx);
-	dma_sync_single_for_cpu(rx->pe_device, dma, queue->buffer_bytes, DMA_BIDIRECTIONAL);
-	ret = rtl_ax_receive_packet(buffer, queue->buffer_bytes, &packet);
+	/* PE has stopped touching this completed buffer. Acquire its RXBD
+	 * length first, then only the cache lines the device actually wrote. */
+	dma_sync_single_for_cpu(rx->pe_device, dma, synced, DMA_BIDIRECTIONAL);
+	written = get_unaligned_le32(buffer) & 0x3fff;
+	if (written > queue->buffer_bytes || written < 20) {
+		ret = -EINVAL;
+	} else {
+		unsigned int span = ALIGN(written, dma_get_cache_alignment());
+		if (span > synced) {
+			dma_sync_single_range_for_cpu(rx->pe_device, dma, synced,
+				span - synced, DMA_BIDIRECTIONAL);
+			synced = span;
+		}
+		ret = rtl_ax_receive_packet(buffer, written, &packet);
+	}
 	if (!ret) {
 
 		rtl_ax_rx_dispatch(rx, !!(item & RTL_AX_RX_WORK_OLD), &packet);
@@ -360,7 +374,7 @@ static void rtl_ax_rx_pe_deliver(struct rtl_ax_rx *rx, unsigned int work)
 		rx->pe_rx_delivered++;
 	} else rx->pe_rx_malformed++;
 	/* Publish PN/SN and discard ARM cache aliases before PE recycles payload. */
-	dma_sync_single_for_device(rx->pe_device, dma, queue->buffer_bytes, DMA_BIDIRECTIONAL);
+	dma_sync_single_for_device(rx->pe_device, dma, synced, DMA_BIDIRECTIONAL);
 	dma_wmb();
 	put_unaligned_le32(BIT(30), rx->pe.memory + RTL_AX_RX_WORK_STATUS + work * 4);
 }
@@ -422,10 +436,17 @@ void rtl_ax_rx_pe_open(struct rtl_ax_rx *rx)
 	dma_wmb();
 }
 
-void rtl_ax_rx_pe_event_ack(struct rtl_ax_rx *rx)
+bool rtl_ax_rx_pe_event_ack(struct rtl_ax_rx *rx)
 {
-	if (rx && READ_ONCE(rx->pe.attached))
-		put_unaligned_le32(get_unaligned_le32(rx->pe.memory + 0x2114), rx->pe.memory + 0x2108);
+	u32 generation;
+
+	if (!rx || !READ_ONCE(rx->pe.attached))
+		return false;
+	generation = get_unaligned_le32(rx->pe.memory + 0x2114);
+	if (generation == get_unaligned_le32(rx->pe.memory + 0x2108))
+		return false;
+	put_unaligned_le32(generation, rx->pe.memory + 0x2108);
+	return true;
 }
 
 void rtl_ax_rx_pe_wake(struct rtl_ax_rx *rx)
@@ -746,6 +767,9 @@ void rtl_ax_rx_open(struct rtl_ax_rx *rx)
 	const struct rtl_ax_io *io = rx->io;
 	unsigned long flags;
 
+	if (rx->rpq_owned)
+		memset(rx->pe.memory + RTL_AX_RX_PHYSTS_QUALIFIED_TSF, 0,
+		       128 * RTL_AX_RX_PHYSTS_CLOCKS * sizeof(u32));
 	spin_lock_irqsave(&rx->irq_lock, flags);
 	io->write32(io->ctx, 0x10b4, RTL_AX_RX_IRQS);
 	io->write32(io->ctx, 0x01a4, BIT(21));
@@ -757,6 +781,14 @@ void rtl_ax_rx_open(struct rtl_ax_rx *rx)
 	spin_unlock_irqrestore(&rx->irq_lock, flags);
 	/* Drain C2H already queued during WCPU/MAC startup as well. */
 	mod_delayed_work(system_wq, &rx->work, 0);
+}
+
+void rtl_ax_rx_physts_reset(struct rtl_ax_rx *rx, unsigned int macid)
+{
+	if (rx->rpq_owned)
+		memset(rx->pe.memory + RTL_AX_RX_PHYSTS_QUALIFIED_TSF +
+		       macid * RTL_AX_RX_PHYSTS_CLOCKS * sizeof(u32), 0,
+		       RTL_AX_RX_PHYSTS_CLOCKS * sizeof(u32));
 }
 
 void rtl_ax_rx_close(struct rtl_ax_rx *rx)
@@ -946,12 +978,13 @@ int rtl_ax_rx_status(struct rtl_ax_rx *rx, char *out, size_t capacity)
 		rx->queues[0].skb_prepare_ns, rx->queues[0].data_bytes,
 		rx->queues[0].unavailable + rx->pe_rdu[0], rx->queues[1].unavailable + rx->pe_rdu[1]);
 	length += scnprintf(out + length, capacity - length,
-		"PE_uplink_frames=%u PE_uplink_bytes=%u ARM_exceptions=%llu ARM_exception_errors=%llu RX_pool=%u NI_pending=%u/%u PE_reordered=%u PE_cross_TID_MPDU=%u\n",
+		"PE_uplink_frames=%u PE_uplink_bytes=%u ARM_exceptions=%llu ARM_exception_errors=%llu RX_pool=%u NI_pending=%u/%u NI_busy=%u PE_reordered=%u PE_cross_TID_MPDU=%u\n",
 		rx->rpq_memory ? get_unaligned_le32(rx->pe.memory + 0x2180) : 0,
 		rx->rpq_memory ? get_unaligned_le32(rx->pe.memory + 0x2184) : 0,
 		rx->pe_rx_delivered, rx->pe_rx_malformed, RTL_AX_RX_BUFFERS,
 		rx->rpq_memory ? get_unaligned_le32(rx->pe.memory + 0x2168) : 0,
 		rx->rpq_memory ? get_unaligned_le32(rx->pe.memory + 0x216c) : 0,
+		rx->rpq_memory ? get_unaligned_le32(rx->pe.memory + 0x21bc) : 0,
 		rx->rpq_memory ? get_unaligned_le32(rx->pe.memory + 0x2000 + 191 * 4) : 0,
 		rx->rpq_memory ? get_unaligned_le32(rx->pe.memory + 0x2000 + RTL_AX_RX_CROSS_TID * 4) : 0);
 	length += scnprintf(out + length, capacity - length,

@@ -18,7 +18,7 @@ int rtl_ax_rx_pe_rpq_start(struct rtl_ax_rx *rx, void *memory, u32 peer_dma,
 void *rtl_ax_rx_pe_memory(struct rtl_ax_rx *rx);
 int rtl_ax_rx_pe_pause(struct rtl_ax_rx *rx);
 void rtl_ax_rx_pe_open(struct rtl_ax_rx *rx);
-void rtl_ax_rx_pe_event_ack(struct rtl_ax_rx *rx);
+bool rtl_ax_rx_pe_event_ack(struct rtl_ax_rx *rx);
 int rtl_ax_rx_pe_rpq_stop(struct rtl_ax_rx *rx);
 void rtl_ax_rx_pe_wake(struct rtl_ax_rx *rx);
 void rtl_ax_rx_uapsd(struct rtl_ax_rx *rx, unsigned int macid, u8 queues);
@@ -31,6 +31,7 @@ void rtl_ax_rx_uplink_enable(struct rtl_ax_rx *rx, unsigned int macid);
 void rtl_ax_rx_uplink_disable(struct rtl_ax_rx *rx, unsigned int macid);
 void rtl_ax_rx_uplink_retire(struct rtl_ax_rx *rx, unsigned int macid);
 void rtl_ax_rx_open(struct rtl_ax_rx *rx);
+void rtl_ax_rx_physts_reset(struct rtl_ax_rx *rx, unsigned int macid);
 void rtl_ax_rx_close(struct rtl_ax_rx *rx);
 void rtl_ax_rx_dfs_epoch(struct rtl_ax_rx *rx);
 void rtl_ax_rx_log_stall(struct rtl_ax_rx *rx);

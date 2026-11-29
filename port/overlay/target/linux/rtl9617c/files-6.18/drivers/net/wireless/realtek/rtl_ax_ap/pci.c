@@ -4,6 +4,7 @@
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#include <linux/hrtimer.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
@@ -12,6 +13,7 @@
 #include <linux/pci.h>
 #include <linux/spinlock.h>
 #include <linux/tyfza1-led.h>
+#include <linux/workqueue.h>
 #include <net/mac80211.h>
 #include "fw.h"
 #include "power.h"
@@ -159,11 +161,21 @@ struct rtl_ax_ap {
 	bool offload_retry;
 	struct wiphy_work ra_update_work;
 	DECLARE_BITMAP(ra_pending, 128);
+	struct rtl_ax_bfee_params bfee[128];
+	u16 bfee_default[2];
+	bool bfee_active;
 	bool peer_authorized[128];
 	u64 offload_started;
 	int offload_result;
 	spinlock_t pn_lock;
+	struct hrtimer tx_batch_timer;
+	ktime_t tx_tail_deadline; /* Owned by tx_tasklet; reset after tasklet_kill. */
+	unsigned int tx_batch_cpu;
+	unsigned int tx_batch_us;
+	unsigned int tx_batch_frames;
+	struct work_struct tx_batch_dispatch;
 	struct tasklet_struct tx_tasklet;
+	atomic_t txq_schedule;
 	u64 tim_requests, tim_updates;
 	u64 ps_poll_requests, ps_poll_errors;
 	bool ap_started, mesh_started;
@@ -171,10 +183,16 @@ struct rtl_ax_ap {
 	DECLARE_BITMAP(station_ids, 128);
 	DECLARE_BITMAP(preload_peers, 128);
 	struct { u8 self[6], peer[6]; u16 aid; bool pending, mesh, client; } retired_stations[128];
-	struct { u8 address[6], aggregation[IEEE80211_NUM_TIDS]; u16 stopping, flushing; } tx_ba[128];
+	struct {
+		u8 address[6], aggregation[IEEE80211_NUM_TIDS];
+		u16 stopping, flushing;
+		u8 short_wd_window;
+		bool short_wd;
+	} tx_ba[128];
 	struct wiphy_delayed_work cleanup_work;
 	struct wiphy_delayed_work ra_work;
 	struct wiphy_delayed_work dm_work;
+	unsigned int dm_tick;
 	struct rtl_ax_traffic_peer traffic[128];
 	struct rtl_ax_traffic_wmm traffic_wmm;
 	u8 traffic_peer;
@@ -436,6 +454,12 @@ static int rtl_ax_receive(void *ctx, const struct rtl_ax_rx_packet *packet)
 		if (ra_sample > 0 && radio->ra_registered[sample.macid]) {
 			rtl_ax_ra_rssi_sample(&radio->ra_rssi_state[sample.macid], &sample,
 				radio->ra_rssi[sample.macid]);
+			if (sample.cfo_valid && radio->chip == RTL_AX_8852C &&
+			    READ_ONCE(radio->peer_authorized[sample.macid]) &&
+			    !READ_ONCE(radio->scanning)) {
+				radio->cfo.samples[sample.macid].sum += sample.cfo;
+				radio->cfo.samples[sample.macid].count++;
+			}
 			radio->ra_rssi_samples[sample.macid]++;
 		}
 		spin_unlock_irqrestore(&radio->command_lock, flags);
@@ -590,9 +614,16 @@ static int rtl_ax_command_flags(struct rtl_ax_ap *radio, unsigned int buffer_cla
 	if (!ret && (receive_ack || done_ack)) {
 		/* Wait for the requested firmware ACK. A receive-only command
 		 * proves acceptance; done-ACK proves execution. */
-		if (!wait_for_completion_timeout(&radio->command_done, msecs_to_jiffies(1000)))
-			ret = -ETIMEDOUT;
-		else if (radio->command_result)
+		unsigned long timeout = msecs_to_jiffies(1000);
+		unsigned long wake_after = msecs_to_jiffies(25);
+
+		if (!wait_for_completion_timeout(&radio->command_done, wake_after)) {
+			/* RPQ can have a pending ACK after a missed PE notification. */
+			rtl_ax_rx_pe_wake(radio->rx);
+			if (!wait_for_completion_timeout(&radio->command_done, timeout - wake_after))
+				ret = -ETIMEDOUT;
+		}
+		if (!ret && radio->command_result)
 			ret = -EREMOTEIO;
 	}
 	if (receive_ack || done_ack) {
@@ -1599,14 +1630,15 @@ static ssize_t radio_cfo_show(struct device *dev,
 		"thresholds=%u,%u,%u,%u steps=%u,%u,%u,%u digital_shift=%u "
 		"timer_ms=%u timer_enabled=%u dynamic_acceleration=%u "
 		"manual_comp=%u valid=%u weight=%u MAC_comp=%u "
-		"cfg=%08x/%08x/%08x periodic_CFO=pending crystal_adjustment=pending\n",
+		"cfg=%08x/%08x/%08x tracked_MACID=%u preamble_CFO_Q2_kHz=%d crystal_cap=%u\n",
 		cfo->initialized ? "applied" : "pending", cfo->crystal_default,
 		cfo->crystal_lower, cfo->crystal_upper,
 		cfo->threshold[0], cfo->threshold[1], cfo->threshold[2], cfo->threshold[3],
 		cfo->step[0], cfo->step[1], cfo->step[2], cfo->step[3], cfo->digital_shift,
 		cfo->timer_period, cfo->timer_enabled, cfo->dynamic_acceleration,
 		rtl_ax_read32(radio, 0x14264) & 255, !!(valid & BIT(29)), (weight >> 24) & 15,
-		power & 7, valid, weight, power);
+		power & 7, valid, weight, power, READ_ONCE(cfo->sample_peer),
+		READ_ONCE(cfo->last), READ_ONCE(cfo->crystal_current));
 }
 static DEVICE_ATTR_RO(radio_cfo);
 
@@ -1801,11 +1833,15 @@ static int rtl_ax_rxdck_tracking_locked(struct rtl_ax_ap *radio)
 	if (radio->chip != RTL_AX_8852C || !radio->channel.configured ||
 	    !radio->rxdck_channel || !rtl_ax_c_rxdck_track(&radio->rxdck,
 		 radio->channel.band, radio->rf_runtime.thermal)) return 0;
+	if (!rtl_ax_tx_running(radio->tx))
+		return 0;
 	ret = rtl_ax_tx_pause(radio->tx);
-	if (ret) return ret;
+	if (ret) {
+		rtl_ax_tx_open(radio->tx);
+		return ret;
+	}
 	/* Actual thermal trigger@2f565c waits2000*10us after TMAC pause. */
-	for (unsigned int i = 0; i < 2000; i++)
-		radio->io.delay_us(radio->io.ctx, 10);
+	usleep_range(20000, 21000);
 	ret = rtl_ax_c_rxdck_start(&radio->io, &radio->rxdck,
 		radio->c_tssi.ready, RTL_AX_RXDCK_THERMAL);
 	rtl_ax_tx_open(radio->tx);
@@ -2501,7 +2537,7 @@ static ssize_t radio_edca_show(struct device *dev,
 			ac, !!(radio->edca_valid & BIT(ac)), addresses[ac], radio->edca_words[ac],
 			rtl_ax_read32(radio, addresses[ac]));
 	length += sysfs_emit_at(buffer, length, "WMM=%u timeout=%u streams=%u selected_MACID=%u busy=%u\n",
-		radio->traffic_wmm.enabled, radio->traffic_wmm.timeout, radio->traffic_wmm.streams,
+		radio->traffic_wmm.enabled, radio->traffic_wmm.hold_ms / 500, radio->traffic_wmm.streams,
 		radio->traffic_peer, radio->traffic_busy);
 	for (ac = 1; ac < 128 && length < PAGE_SIZE - 160; ac++) {
 		const struct rtl_ax_traffic_peer *p = &radio->traffic[ac];
