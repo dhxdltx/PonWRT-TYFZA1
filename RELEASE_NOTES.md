@@ -1,3 +1,7 @@
+## v0.9.1-beta-cfw
+
+- 固件自用。
+
 ## v0.9.1-beta
 
 - 固件预装 `kmod-dummy`、`ip-full` 和 `dnsmasq-full`，支持创建 dummy 网络接口，并提供完整的 iproute2 和 dnsmasq 功能。
