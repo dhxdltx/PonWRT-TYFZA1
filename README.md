@@ -2,9 +2,9 @@
 
 # PonWRT-TYFZA1
 
-**天翼 TYFZA1 光猫的原生 OpenWrt 固件**
+**天翼 TYFZA1 光猫的原生 OpenWrt 固件 · v0.9.1-beta**
 
-PON 全制式光口 · 双频 Wi-Fi 6 · 双 PE 硬件加速 · 单镜像双机型兼容
+PON 光口 · 双频 Wi-Fi 6 · 双 PE 硬件加速 · 单镜像双机型兼容
 
 <p>
   <a href="https://github.com/LeoooChen/PonWRT-TYFZA1/releases"><img src="https://img.shields.io/github/v/release/LeoooChen/PonWRT-TYFZA1?include_prereleases&amp;label=release&amp;color=0f766e" alt="Latest Release"></a>
@@ -32,7 +32,7 @@ PON 全制式光口 · 双频 Wi-Fi 6 · 双 PE 硬件加速 · 单镜像双机�
 
 ## 核心特性
 
-- **全制式 PON 与 IPTV**：支持 EPON、10G-EPON、GPON、XG-PON 与 XGS-PON 线路认证，内置多组播通道与 IGMP 侦听管理。
+- **PON 与 IPTV**：支持 EPON（未测试）、10G-EPON、XG-PON 与 XGS-PON 线路认证，内置多组播通道与 IGMP 侦听管理。
 - **双频 Wi-Fi 6（HE160）**：5 GHz（RTL8852C）支持 160 MHz 频宽，2.4 GHz（RTL8192XB）支持 Wi-Fi 6，提供 AP、Client（STA）、Monitor 与 802.11s Mesh 模式。
 - **全链路硬件加速**：基于 RTL9617C 双 Taroko PE 核心与 NI/FE/QM 硬件转发引擎，实现有线与无线流量双向硬件卸载，并在 LuCI 实时展示加速状态与硬件流表计数。
 - **原生 OpenWrt 生态**：集成 LuCI 管理界面与 Argon 主题，内置 MACVLAN 与 SFTP 服务端，接入官方 APK 软件源并支持标准 `sysupgrade` 升级。
@@ -47,16 +47,20 @@ PON 全制式光口 · 双频 Wi-Fi 6 · 双 PE 硬件加速 · 单镜像双机�
 
 ## 性能实测
 
+**v0.9.1-beta**　5 GHz HE160 单流下行实测，TYFZA1 向 Mac 发送，接收端统计 25 秒。UDP 固定 CPU1 为 1,965.80 Mbps，固定 CPU2 为 1,979.01 Mbps，TCP 固定 CPU1 为 1,757.39 Mbps。
+
+### v0.9.0-beta 历史实测
+
 > 测试条件：Mac 通过 5 GHz Wi-Fi 6（160 MHz）连接运行 `v0.9.0-beta` 的 TYFZA1；iperf3 为单流 20 秒测试，取正式固件记录的最高接收端均值。
 
-### iperf3 单流吞吐
+#### iperf3 单流吞吐
 
 | 协议 | 上行 · Mac → TYFZA1（Mbps） | 下行 · TYFZA1 → Mac（Mbps） |
 | :--- | ---: | ---: |
 | **TCP** | **1710.6** | **1766.2** |
 | **UDP** | **1920.5** | **1985.5** |
 
-### LibreSpeed 测速
+#### LibreSpeed 测速
 
 下载 **1848 Mbps** · 上传 **1825 Mbps** · 延迟 **2.80 ms** · 抖动 **0.10 ms**
 
@@ -76,6 +80,7 @@ PON 全制式光口 · 双频 Wi-Fi 6 · 双 PE 硬件加速 · 单镜像双机�
 | :--- | :--- |
 | `sysupgrade.bin` | 原生 U-Boot 首次刷入，或 OpenWrt 后续升级 |
 | `tyfza1-telnet-install.tar.gz` | 从原厂系统通过 Telnet 安装至备用系统槽 |
+| `tyfza1-apk.tar.gz` | 与本版固件匹配的离线 APK 软件源，含内核模块 |
 | `SHA256SUMS` | 发布文件 SHA-256 校验值 |
 
 ### 2. 通过原生 U-Boot 安装（推荐）
@@ -113,6 +118,8 @@ sysupgrade /tmp/sysupgrade.bin
 sysupgrade -n /tmp/sysupgrade.bin
 ```
 
+升级前可在 LuCI 下载配置备份。日常升级保留已有的网络、无线和 ONU 配置。
+
 ## 基础配置
 
 首次登录 **[http://192.168.1.1](http://192.168.1.1/)** 后请先设置管理员密码。主要配置入口如下：
@@ -128,11 +135,14 @@ sysupgrade -n /tmp/sysupgrade.bin
 
 **接口与无线说明**
 
+- **默认热点**：全新刷入或恢复出厂后，`TYFZA1-2.4G` 和 `TYFZA1-5G` 默认开启，使用 WPA2，初始密码均为 `88888888`。保留配置升级会沿用已有无线设置。
 - **网口与 MAC**：`lan1`–`lan4` 与机身 LAN1–LAN4 一一对应（2.5G 版蓝口为 `lan1`），PON 业务接口为 `pon0`。业务 MAC 默认读取自原厂 `ELAN_MAC_ADDR`，可在网络接口中自定义；**「ONU → 线路与认证」** 中的 ONU MAC 用于 EPON 注册与 OAM。
 - **无线工作模式**：支持 AP、Client（STA）、Monitor 和 802.11s Mesh（每个射频支持运行一个主接口）。可使用单频段 STA 连接上级 Wi-Fi、另一频段开启 AP 组成无线中继。STA 支持 CCMP 及 PE/NI/FE 硬件加速（详见 [STA 实现记录](docs/sta-hardware-offload.md)）；Mesh 由 mac80211 转发并采用 SAE 软件加密。
 - **DFS 信道**：选用 5 GHz DFS 信道时，无线会先执行雷达检测（CAC），完成后自动广播 SSID。
 
 ## 软件包管理
+
+v0.9.1-beta 内置 `ip-full`、`dnsmasq-full` 和 `kmod-dummy`。可用 `ip link add dummy0 type dummy` 创建虚拟接口。
 
 固件已配置 OpenWrt 官方 snapshot 软件源及签名公钥，可通过 LuCI **「系统 → 软件包」** 或终端直接安装应用：
 
@@ -164,7 +174,7 @@ PonWRT-TYFZA1 利用 RTL9617C 内置的两颗 MIPS32 / Taroko 包处理核心（
 工作流会自动获取编译依赖、运行时文件与 FIT 签名材料，无需配置本地环境：
 
 1. **Fork** 本仓库，并在仓库的 **Actions** 页面启用工作流。
-2. 打开 **Build TYFZA1 firmware → Run workflow**，选择目标分支并填写 `release_tag`（例如 `v0.9.0-beta`）。
+2. 打开 **Build TYFZA1 firmware → Run workflow**，选择目标分支并填写 `release_tag`（例如 `v0.9.1-beta`）。
 3. 如需自定义软件包，可将配置文件提交至仓库，并在 `config_file` 中填写相对路径；如需覆写已有 Release，勾选 `replace_release`。
 4. 构建完成后，在 **Releases** 或该次运行的 **Artifacts → firmware-and-build-log** 中下载成品固件。
 
