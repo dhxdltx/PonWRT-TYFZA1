@@ -30,6 +30,39 @@ PON 光口 · 双频 Wi-Fi 6 · 双 PE 硬件加速 · 单镜像双机型兼容
 
 **PonWRT-TYFZA1** 是面向中国电信天翼 **TYFZA1**（Realtek RTL9617C 四核 Cortex-A55）光猫的原生 OpenWrt 固件，基于 **Linux 6.18.55** 构建。同一份镜像同时支持全千兆版与 2.5G 口版。
 
+## FTTR 下行 OLT 扩展
+
+本分支集成了作者fengUi的FTTR组件。（`fengUi/PonWRT-TYFZA1-FTTR`）完整集成了针对 **TYFZA1 下行 Cane/Pango FPGA Micro-OLT** 的开源 FTTR 主从控制套件与预编译安装包：
+
+### 已实现核心功能
+
+1. **硬件链路与内核数据面（`tyfza1-fttr-ni.ko` + `fttr_link_repair`）**
+   - 对接 RTL9617C Port 6（XGE6）与板载 Cane/Pango FPGA Micro-OLT 核心，自动创建 `fttr0` 业务网口与 `molt_omci` 管理网口（EtherType `0x8888`）。
+   - 支持冷启动与热重启自动拉起 FPGA 与 Port 6 SerDes 链路至 `ONLINE - STATE O5` 状态，提供 `/dev/fpga_mdio` 寄存器读写接口，并默认关闭高频调试刷屏日志（支持 `debug=1` 按需开启）。
+2. **PLOAM / OMCI 自动发现与从光猫开局（`fttrd`）**
+   - 支持最多 16 台下游从光猫（Slot `0..15`）的 ONU 自动发现、`Alloc-ID`（PLOAM `0x0A`）分配与 `GEM Port` 管理。
+   - 针对 Realtek `TYFCA1` 从光猫自动下发完整桥接业务流：`T-CONT 0x8000`、GAL Profile（ME 272）、MAC Bridge（ME 45）、GEM CTP（ME 268）、**IEEE 802.1p Mapper（ME 130）** 与 GEM IW TP（ME 266），打通上下行 UNI/VEIP 通道。
+3. **内置纯 Rust E-Link v3 服务端与 Wi-Fi 协同**
+   - `fttrd` 原生内置纯 Rust E-Link v3 服务端，自动放行并监听 **TCP 32768** 端口。
+   - 支持全 OUI `TYFCA1` 匹配、信道配置下发与回读，并解除旧版 64 帧断连限制，支持主从路由 Wi-Fi 参数协同。
+4. **TR-069 管理专网与内置 CWMP ACS（`br-tr069`）**
+   - 自动创建并维护 VLAN 46 管理网桥 `br-tr069`（`br-lan.46`，`192.168.46.1/24`）及防火墙放行规则，为 `br-tr069` 提供带 `force=1` 与 Option 3/6 的独立 DHCP 服务，配合内置轻量化 CWMP ACS 实现从猫纳管与参数下发。
+5. **CLI 运维与 LuCI 中文可视化面板（`fttrctl` + `luci-app-fttr`）**
+   - 提供 `ubus`（`fttr` 对象）与 `fttrctl` 命令行工具，实时查看链路、光功率校准与从猫在线状态。
+   - 在 OpenWrt Web 后台提供 **「网络 → FTTR」** 中文管理界面，支持状态总览、从猫拓扑视图、配置同步、硬件/光校准状态查看等可视化操作。
+
+### FTTR 源码与预编译目录结构
+
+| 目录 / 文件 | 说明 |
+| :--- | :--- |
+| [`fttr/openwrt-fttr/`](fttr/openwrt-fttr) | 纯 Rust 用户态守护进程 `fttrd` / `fttrctl` 全量源码（E-Link v3、OMCI、CWMP ACS、MQTT、管理网配置） |
+| [`fttr/tyfza1-fttr-ni/`](fttr/tyfza1-fttr-ni) | 内核数据面驱动 `tyfza1_fttr_ni.c`（静默日志版）及头文件、`Makefile` |
+| [`fttr/luci-app-fttr/`](fttr/luci-app-fttr) | LuCI 前端编译产物（`package` 分支）、菜单/ACL 权限定义及中文翻译 |
+| [`fttr/luci-app-fttr-src/`](fttr/luci-app-fttr-src) | LuCI 前端完整 TypeScript 源码（`main` 分支） |
+| [`fttr/tyfza1-fttr-olt/`](fttr/tyfza1-fttr-olt) | OpenWrt 打包定义、`procd` 服务脚本（`fttr-olt.init`）、`rpcd` 接口与 C 诊断工具源码 |
+| [`prebuilt/`](prebuilt) | 最新预编译安装包 `tyfza1-fttr-olt_2026.11.29-6_aarch64_cortex-a53.ipk` 及 `SHA256SUMS` |
+
+
 ## 核心特性
 
 - **PON 与 IPTV**：支持 EPON（未测试）、10G-EPON、XG-PON 与 XGS-PON 线路认证，内置多组播通道与 IGMP 侦听管理。
