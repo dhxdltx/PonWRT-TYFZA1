@@ -1,3 +1,7 @@
+## v0.9.1-beta-cfw+olt
+
+- 固件自用。加入fengUi/PonWRT-TYFZA1-FTTR的下行光模块。
+
 ## v0.9.1-beta-cfw
 
 - 固件自用。
