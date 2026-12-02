@@ -1,0 +1,918 @@
+.fttr-topology {
+	--topo-bg: Canvas;
+	--topo-text: CanvasText;
+	--topo-border: color-mix(in srgb, var(--topo-text) 18%, transparent);
+	--topo-muted: color-mix(in srgb, var(--topo-text) 65%, var(--topo-bg));
+	--topo-card: color-mix(in srgb, var(--topo-bg) 97%, var(--topo-text));
+	--topo-blue: #2876df;
+	--topo-green: #158353;
+	--topo-amber: #a96908;
+	--topo-red: #b42318;
+	color: var(--topo-text);
+}
+.fttr-topology[data-dark="true"] {
+	--topo-blue: #75adff;
+	--topo-green: #51d9a2;
+	--topo-amber: #eab969;
+	--topo-red: #ff8078;
+}
+.fttr-topology *,
+.fttr-topology *::before,
+.fttr-topology *::after {
+	box-sizing: border-box;
+}
+.fttr-topology [hidden] {
+	/* biome-ignore lint/complexity/noImportantStyles: Hidden controls must stay hidden regardless of theme or component display rules. */
+	display: none !important;
+}
+.fttr-topology button {
+	font: inherit;
+}
+.fttr-topology summary {
+	cursor: pointer;
+	line-height: 22px;
+}
+.fttr-topology button:focus-visible,
+.fttr-topology summary:focus-visible,
+.fttr-topology input:focus-visible,
+.fttr-topology .topo-viewport:focus-visible {
+	outline: 3px solid var(--topo-blue);
+	outline-offset: 2px;
+}
+.fttr-topology .topo-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 16px;
+	margin-bottom: 16px;
+}
+.fttr-topology .topo-header h2 {
+	margin: 0 0 6px;
+}
+.fttr-topology .topo-subtitle {
+	margin: 0;
+	font-size: 12px;
+	color: var(--topo-muted);
+}
+.fttr-topology .topo-counts,
+.fttr-topology .topo-toolbar,
+.fttr-topology .topo-client-counts {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.fttr-topology .topo-count {
+	border: 1px solid var(--topo-border);
+	border-radius: 8px;
+	padding: 8px 14px;
+	background: var(--topo-card);
+	font-size: 12px;
+	color: var(--topo-muted);
+}
+.fttr-topology .topo-count strong {
+	color: var(--topo-text);
+	font-size: 20px;
+	margin-right: 8px;
+}
+.fttr-topology .topo-notices:empty {
+	display: none;
+}
+.fttr-topology .topo-notices {
+	border-left: 3px solid var(--topo-amber);
+	padding: 8px 12px;
+	margin-bottom: 12px;
+	background: color-mix(in srgb, var(--topo-amber) 7%, var(--topo-bg));
+}
+.fttr-topology .topo-notices p {
+	margin: 4px 0;
+}
+.fttr-topology .topo-controls-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 10px;
+	padding: 10px 14px;
+	border: 1px solid var(--topo-border);
+	border-bottom: 0;
+	border-radius: 12px 12px 0 0;
+	background: var(--topo-card);
+}
+.fttr-topology .topo-device-picker {
+	display: flex;
+	gap: 8px;
+	align-items: center;
+	font-size: 12px;
+	margin: 0;
+}
+.fttr-topology .topo-device-picker select {
+	max-width: 240px;
+	min-width: 0;
+	height: 30px;
+	font-size: 12px;
+}
+.fttr-topology .topo-filter-bar {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+.fttr-topology .topo-search-wrap {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+}
+.fttr-topology .topo-search {
+	min-width: 210px;
+	max-width: 280px;
+	height: 30px;
+	padding: 4px 26px 4px 10px;
+	font-size: 12px;
+	border: 1px solid var(--topo-border);
+	border-radius: 7px;
+	background: var(--topo-bg);
+	color: var(--topo-text);
+}
+.fttr-topology .topo-search-clear {
+	position: absolute;
+	right: 4px;
+	width: 20px;
+	height: 20px;
+	border: 0;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--topo-muted);
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 13px;
+	line-height: 1;
+}
+.fttr-topology .topo-search-clear:hover {
+	color: var(--topo-text);
+	background: color-mix(in srgb, var(--topo-text) 8%, transparent);
+}
+.fttr-topology .topo-match-count {
+	font:
+		11px ui-monospace,
+		monospace;
+	color: var(--topo-blue);
+	padding: 2px 7px;
+	border-radius: 999px;
+	background: color-mix(in srgb, var(--topo-blue) 12%, transparent);
+}
+.fttr-topology .topo-filter-pills {
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	margin: 0;
+	padding: 2px;
+	border: 1px solid var(--topo-border);
+	border-radius: 8px;
+	background: var(--topo-bg);
+}
+.fttr-topology .topo-filter-pill {
+	border: 0;
+	background: transparent;
+	color: var(--topo-muted);
+	font-size: 11px;
+	height: 24px;
+	padding: 0 10px;
+	border-radius: 6px;
+	cursor: pointer;
+	transition:
+		background-color 0.12s,
+		color 0.12s;
+}
+.fttr-topology .topo-filter-pill:hover {
+	color: var(--topo-text);
+}
+.fttr-topology .topo-filter-pill.is-active {
+	background: color-mix(in srgb, var(--topo-blue) 14%, transparent);
+	color: var(--topo-blue);
+	font-weight: 600;
+}
+.fttr-topology .topo-workspace {
+	--topo-stage-h: clamp(440px, calc(100vh - 320px), 920px);
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) 350px;
+	height: var(--topo-stage-h);
+	border: 1px solid var(--topo-border);
+	border-radius: 0 0 12px 12px;
+	overflow: hidden;
+	background: var(--topo-bg);
+}
+.fttr-topology .topo-workspace.is-panel-collapsed {
+	grid-template-columns: minmax(0, 1fr);
+}
+.fttr-topology .topo-workspace.is-fullscreen,
+.fttr-topology .topo-workspace:fullscreen {
+	position: fixed;
+	inset: 0;
+	z-index: 1050;
+	width: 100vw;
+	height: 100vh;
+	border-radius: 0;
+	border: 0;
+	background: var(--topo-bg);
+	color: var(--topo-text);
+}
+.fttr-topology .topo-stage {
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+}
+.fttr-topology .topo-stage-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	padding: 10px 14px;
+	border-bottom: 1px solid var(--topo-border);
+	flex-wrap: wrap;
+}
+.fttr-topology .topo-stage-heading {
+	font-size: 13px;
+	font-weight: 600;
+}
+.fttr-topology .topo-sampled {
+	margin-left: 10px;
+	font-size: 11px;
+	font-weight: normal;
+	color: var(--topo-muted);
+}
+.fttr-topology .topo-sampled[data-stale="true"] {
+	color: var(--topo-amber);
+}
+.fttr-topology .topo-tool-group {
+	display: inline-flex;
+	align-items: center;
+	border: 1px solid var(--topo-border);
+	border-radius: 7px;
+	overflow: hidden;
+	background: var(--topo-card);
+}
+.fttr-topology .topo-tool-btn {
+	height: 28px;
+	min-width: 28px;
+	padding: 0 9px;
+	margin: 0;
+	border: 1px solid var(--topo-border);
+	border-radius: 7px;
+	background: var(--topo-card);
+	color: var(--topo-text);
+	font-size: 12px;
+	line-height: 1;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 5px;
+	cursor: pointer;
+	transition:
+		background-color 0.12s,
+		border-color 0.12s,
+		color 0.12s;
+}
+.fttr-topology .topo-tool-group .topo-tool-btn {
+	border: 0;
+	border-radius: 0;
+	border-right: 1px solid var(--topo-border);
+}
+.fttr-topology .topo-tool-group .topo-tool-btn:last-child {
+	border-right: 0;
+}
+.fttr-topology .topo-tool-btn.is-icon {
+	padding: 0 6px;
+}
+.fttr-topology .topo-btn-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 15px;
+	height: 15px;
+	flex: 0 0 15px;
+}
+.fttr-topology .topo-btn-icon svg {
+	width: 15px;
+	height: 15px;
+	display: block;
+}
+.fttr-topology .topo-tool-btn:hover:not(:disabled) {
+	border-color: var(--topo-blue);
+	color: var(--topo-blue);
+	background: color-mix(in srgb, var(--topo-blue) 7%, var(--topo-card));
+}
+.fttr-topology .topo-tool-btn:disabled {
+	opacity: 0.5;
+	cursor: not-allowed;
+}
+.fttr-topology .topo-tool-btn.is-primary {
+	border-color: color-mix(in srgb, var(--topo-blue) 45%, transparent);
+	color: var(--topo-blue);
+	background: color-mix(in srgb, var(--topo-blue) 10%, var(--topo-card));
+}
+.fttr-topology .topo-tool-btn[aria-pressed="true"] {
+	border-color: var(--topo-blue);
+	color: var(--topo-blue);
+	background: color-mix(in srgb, var(--topo-blue) 12%, var(--topo-card));
+	font-weight: 600;
+}
+.fttr-topology .topo-zoom-btn {
+	min-width: 48px;
+	font:
+		11px ui-monospace,
+		monospace;
+	color: var(--topo-muted);
+}
+.fttr-topology .topo-viewport-wrap {
+	position: relative;
+	flex: 1;
+	min-height: 0;
+	background: var(--topo-bg);
+}
+.fttr-topology .topo-viewport {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	overflow: hidden;
+	cursor: grab;
+	touch-action: none;
+	user-select: none;
+	-webkit-user-select: none;
+	background-color: color-mix(in srgb, var(--topo-bg) 96%, var(--topo-text));
+	background-image: radial-gradient(var(--topo-border) 1px, transparent 1px);
+	background-size: 24px 24px;
+}
+.fttr-topology .topo-graph-card {
+	position: relative;
+	display: block;
+	text-align: left;
+	padding: 0;
+	border: 1px solid var(--topo-border);
+	border-radius: 12px;
+	background: var(--topo-card);
+	color: var(--topo-text);
+	box-shadow: 0 4px 14px #0000000b;
+	cursor: pointer;
+	user-select: none;
+	-webkit-user-select: none;
+	overflow: hidden;
+	transition:
+		border-color 0.12s,
+		box-shadow 0.12s,
+		opacity 0.15s,
+		filter 0.15s;
+}
+.fttr-topology .topo-viewport.is-panning {
+	/* biome-ignore lint/complexity/noImportantStyles: G6 sets the viewport cursor inline while rendering. */
+	cursor: grabbing !important;
+}
+.fttr-topology .topo-viewport.is-panning .topo-graph-card {
+	cursor: grabbing;
+}
+.fttr-topology .topo-graph-card:hover {
+	border-color: var(--topo-blue);
+	box-shadow: 0 8px 22px #00000018;
+}
+.fttr-topology .topo-graph-card.is-selected {
+	border: 2px solid var(--topo-blue);
+	box-shadow: 0 0 0 3px color-mix(in srgb, var(--topo-blue) 20%, transparent);
+}
+.fttr-topology .topo-graph-card.is-dimmed {
+	opacity: 0.28;
+	filter: grayscale(0.35);
+}
+.fttr-topology .topo-graph-card.is-controller {
+	border-top: 3px solid var(--topo-blue);
+}
+.fttr-topology .topo-graph-card.is-onu.topo-neutral {
+	border-style: dashed;
+}
+.fttr-topology .topo-card-content {
+	padding: 12px 14px;
+	width: 100%;
+	height: 100%;
+}
+.fttr-topology .topo-graph-card::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	border-radius: inherit;
+	background: linear-gradient(135deg, color-mix(in srgb, var(--topo-blue) 4%, transparent), transparent 55%);
+}
+.fttr-topology .topo-card-head {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+}
+.fttr-topology .topo-device-icon {
+	display: inline-flex;
+	flex: 0 0 38px;
+	height: 38px;
+	align-items: center;
+	justify-content: center;
+	border-radius: 9px;
+	border: 1px solid color-mix(in srgb, var(--topo-blue) 28%, transparent);
+	color: var(--topo-blue);
+	background: color-mix(in srgb, var(--topo-blue) 9%, var(--topo-bg));
+}
+.fttr-topology .topo-device-icon svg {
+	width: 22px;
+	height: 22px;
+	display: block;
+}
+.fttr-topology .topo-card-title {
+	min-width: 0;
+	flex: 1;
+}
+.fttr-topology .topo-card-title strong {
+	display: block;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	font-size: 14px;
+	line-height: 21px;
+}
+.fttr-topology .topo-card-title small {
+	display: block;
+	font-size: 12px;
+	line-height: 18px;
+	color: var(--topo-muted);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.fttr-topology .topo-dot {
+	width: 8px;
+	height: 8px;
+	flex: 0 0 8px;
+	border-radius: 50%;
+	background: var(--topo-muted);
+}
+.fttr-topology .topo-dot.topo-success {
+	background: var(--topo-green);
+}
+.fttr-topology .topo-dot.topo-info {
+	background: var(--topo-blue);
+}
+.fttr-topology .topo-dot.topo-warning {
+	background: var(--topo-amber);
+}
+.fttr-topology .topo-dot.topo-danger {
+	background: var(--topo-red);
+}
+.fttr-topology .topo-card-address {
+	font:
+		11px / 20px ui-monospace,
+		monospace;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	margin: 3px 0 5px;
+	color: var(--topo-muted);
+}
+.fttr-topology .topo-card-metric {
+	border-top: 1px solid var(--topo-border);
+	padding-top: 6px;
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	font-size: 12px;
+}
+.fttr-topology .topo-card-metric strong {
+	color: var(--topo-blue);
+	font:
+		600 14px ui-monospace,
+		monospace;
+	white-space: nowrap;
+}
+.fttr-topology .topo-card-foot {
+	display: flex;
+	justify-content: space-between;
+	gap: 8px;
+	color: var(--topo-muted);
+	font-size: 11px;
+	margin-top: 5px;
+}
+.fttr-topology .topo-card-foot span {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.fttr-topology .topo-card-note {
+	font-size: 11px;
+	color: var(--topo-muted);
+	display: block;
+	margin-top: 5px;
+}
+.fttr-topology .topo-card-overflow {
+	position: absolute;
+	right: 10px;
+	top: 6px;
+	font-size: 10px;
+	line-height: 15px;
+	padding: 1px 6px;
+	border-radius: 999px;
+	color: var(--topo-blue);
+	background: color-mix(in srgb, var(--topo-blue) 11%, var(--topo-card));
+	border: 1px solid color-mix(in srgb, var(--topo-blue) 28%, transparent);
+	pointer-events: none;
+}
+.fttr-topology .topo-card-overflow.is-warn {
+	background: transparent;
+	border: 0;
+	padding: 0;
+}
+.fttr-topology .topo-client-content {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 8px 12px;
+}
+.fttr-topology .topo-client-content .topo-device-icon {
+	height: 34px;
+	flex-basis: 34px;
+}
+.fttr-topology .topo-client-content .topo-device-icon svg {
+	width: 18px;
+	height: 18px;
+}
+.fttr-topology .topo-overlay {
+	position: absolute;
+	inset: 0;
+	display: grid;
+	place-content: center;
+	padding: 32px;
+	text-align: center;
+	gap: 12px;
+	background: var(--topo-bg);
+	z-index: 5;
+}
+.fttr-topology .topo-pan-toggle {
+	display: none;
+	position: absolute;
+	left: 10px;
+	top: 10px;
+	z-index: 4;
+	box-sizing: border-box;
+	width: 40px;
+	height: 40px;
+	min-width: 0;
+	min-height: 0;
+	margin: 0;
+	padding: 0;
+	align-items: center;
+	justify-content: center;
+	border: 1px solid var(--topo-border);
+	border-radius: 50%;
+	background: var(--topo-card);
+	color: var(--topo-text);
+	cursor: pointer;
+	font-size: 18px;
+	line-height: 1;
+	box-shadow: 0 2px 8px #00000026;
+	transition:
+		background-color 0.12s,
+		border-color 0.12s,
+		color 0.12s;
+}
+.fttr-topology .topo-pan-toggle[aria-pressed="true"] {
+	border-color: var(--topo-blue);
+	color: var(--topo-blue);
+	background: color-mix(in srgb, var(--topo-blue) 12%, var(--topo-card));
+}
+.fttr-topology .topo-pan-toggle .topo-btn-icon {
+	width: 20px;
+	height: 20px;
+	flex: 0 0 20px;
+}
+.fttr-topology .topo-pan-toggle .topo-btn-icon svg {
+	width: 20px;
+	height: 20px;
+}
+.fttr-topology .topo-legend {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px 16px;
+	padding: 10px 16px;
+	font-size: 11px;
+	color: var(--topo-muted);
+	border-top: 1px solid var(--topo-border);
+}
+.fttr-topology .topo-legend i {
+	width: 22px;
+	display: inline-block;
+	vertical-align: middle;
+	border-top: 2px solid var(--topo-blue);
+	margin-right: 6px;
+}
+.fttr-topology .topo-legend i.is-learned {
+	border-top-style: dashed;
+	border-color: var(--topo-muted);
+}
+.fttr-topology .topo-legend i.is-associated {
+	border-top-style: dotted;
+	border-color: var(--topo-green);
+}
+.fttr-topology .topo-panel {
+	border-left: 1px solid var(--topo-border);
+	height: 100%;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	background: var(--topo-card);
+	scrollbar-gutter: stable;
+}
+.fttr-topology .topo-workspace.is-panel-collapsed .topo-panel {
+	display: none;
+}
+.fttr-topology .topo-panel-title {
+	padding: 20px;
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	justify-content: space-between;
+	border-bottom: 1px solid var(--topo-border);
+}
+.fttr-topology .topo-panel-title h3 {
+	margin: 5px 0 0;
+	font-size: 16px;
+	overflow-wrap: anywhere;
+}
+.fttr-topology .topo-panel-title small {
+	color: var(--topo-muted);
+	font-size: 11px;
+}
+.fttr-topology .topo-chip {
+	display: inline-block;
+	border: 1px solid var(--topo-border);
+	border-radius: 5px;
+	padding: 2px 6px;
+	font-size: 11px;
+	line-height: 16px;
+	white-space: nowrap;
+	font-weight: 500;
+}
+.fttr-topology .topo-card-metric .topo-chip {
+	margin-left: auto;
+	max-width: 120px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.fttr-topology .topo-chip.topo-info {
+	color: var(--topo-blue);
+	border-color: color-mix(in srgb, var(--topo-blue) 30%, transparent);
+	background: color-mix(in srgb, var(--topo-blue) 7%, transparent);
+}
+.fttr-topology .topo-chip.topo-success {
+	color: var(--topo-green);
+	border-color: color-mix(in srgb, var(--topo-green) 30%, transparent);
+	background: color-mix(in srgb, var(--topo-green) 7%, transparent);
+}
+.fttr-topology .topo-chip.topo-warning {
+	color: var(--topo-amber);
+	border-color: color-mix(in srgb, var(--topo-amber) 30%, transparent);
+	background: color-mix(in srgb, var(--topo-amber) 7%, transparent);
+}
+.fttr-topology .topo-chip.topo-danger {
+	color: var(--topo-red);
+	border-color: color-mix(in srgb, var(--topo-red) 30%, transparent);
+	background: color-mix(in srgb, var(--topo-red) 7%, transparent);
+}
+.fttr-topology .topo-detail-section {
+	padding: 17px 20px;
+	border-bottom: 1px solid var(--topo-border);
+}
+.fttr-topology .topo-detail-section h4 {
+	font-size: 12px;
+	margin: 0 0 13px;
+	font-weight: 650;
+}
+.fttr-topology dl {
+	margin: 0;
+}
+.fttr-topology .topo-detail-row {
+	display: grid;
+	grid-template-columns: minmax(90px, 0.9fr) minmax(0, 1.1fr);
+	gap: 10px;
+	font-size: 12px;
+	line-height: 20px;
+	margin: 7px 0;
+	align-items: start;
+}
+.fttr-topology .topo-detail-row dt {
+	color: var(--topo-muted);
+	font-weight: normal;
+}
+.fttr-topology .topo-detail-row dd {
+	margin: 0;
+	text-align: right;
+	overflow-wrap: anywhere;
+}
+.fttr-topology .topo-address-more {
+	margin-top: 5px;
+}
+.fttr-topology .topo-address-more summary {
+	color: var(--topo-blue);
+	font-size: 10px;
+	line-height: 16px;
+}
+.fttr-topology .topo-address-list {
+	margin-top: 6px;
+	text-align: left;
+	font:
+		11px / 17px ui-monospace,
+		monospace;
+	overflow-wrap: anywhere;
+}
+.fttr-topology .topo-detail-row .topo-chip {
+	white-space: normal;
+}
+.fttr-topology .topo-measure {
+	font-family: ui-monospace, monospace;
+}
+.fttr-topology .topo-measure small {
+	display: block;
+	color: var(--topo-muted);
+	font: 9px / 14px inherit;
+	overflow-wrap: anywhere;
+}
+.fttr-topology .topo-muted {
+	font-size: 12px;
+	line-height: 19px;
+	color: var(--topo-muted);
+}
+.fttr-topology .topo-inset {
+	padding: 10px;
+	border: 1px solid var(--topo-border);
+	border-radius: 7px;
+	margin: 8px 0;
+	font-size: 12px;
+	overflow-wrap: anywhere;
+}
+.fttr-topology .topo-inset p {
+	margin: 4px 0;
+}
+.fttr-topology .topo-list-client {
+	width: 100%;
+	padding: 10px 12px;
+	margin: 8px 0;
+	border: 1px solid var(--topo-border);
+	border-radius: 7px;
+	text-align: left;
+	background: var(--topo-bg);
+	color: var(--topo-text);
+	cursor: pointer;
+}
+.fttr-topology .topo-list-client.is-selected {
+	border-color: var(--topo-blue);
+}
+.fttr-topology .topo-list-client strong,
+.fttr-topology .topo-list-client small,
+.fttr-topology .topo-list-client span {
+	display: block;
+	overflow-wrap: anywhere;
+	font-size: 12px;
+	line-height: 19px;
+}
+.fttr-topology .topo-list-client small,
+.fttr-topology .topo-list-client span {
+	color: var(--topo-muted);
+	font-size: 11px;
+}
+.fttr-topology .topo-error {
+	color: var(--topo-amber);
+	padding: 0 20px;
+	font-size: 12px;
+	overflow-wrap: anywhere;
+}
+.fttr-topology .topo-detail-section .topo-error {
+	padding: 0;
+}
+.fttr-topology .topo-back {
+	border: 0;
+	background: none;
+	color: var(--topo-blue);
+	padding: 16px 20px 0;
+	cursor: pointer;
+	text-align: left;
+}
+.fttr-topology .topo-empty {
+	padding: 32px 20px;
+	color: var(--topo-muted);
+}
+.fttr-topology .topo-sources {
+	margin: 16px 20px;
+	font-size: 11px;
+}
+.fttr-topology .topo-source {
+	padding: 10px 0;
+	border-bottom: 1px solid var(--topo-border);
+	overflow-wrap: anywhere;
+}
+.fttr-topology .topo-source .topo-chip {
+	float: right;
+}
+.fttr-topology .topo-source small {
+	display: block;
+	color: var(--topo-muted);
+	margin-top: 4px;
+}
+.fttr-topology .topo-client-content .topo-card-title small {
+	line-height: 16px;
+}
+.fttr-topology pre {
+	max-width: 100%;
+	max-height: 300px;
+	overflow: auto;
+	font-size: 10px;
+	background: var(--topo-bg);
+	color: var(--topo-text);
+	padding: 8px;
+}
+.fttr-topology .topo-footer {
+	padding: 10px 0;
+	color: var(--topo-muted);
+	font-size: 11px;
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	gap: 6px;
+}
+@media (min-width: 1700px) {
+	.fttr-topology .topo-workspace {
+		grid-template-columns: minmax(0, 1fr) 390px;
+	}
+}
+@media (max-width: 1100px) {
+	.fttr-topology .topo-workspace {
+		grid-template-columns: minmax(0, 1fr) 310px;
+	}
+	.fttr-topology .topo-detail-section,
+	.fttr-topology .topo-panel-title {
+		padding: 16px;
+	}
+}
+@media (max-width: 850px) {
+	.fttr-topology .topo-workspace {
+		grid-template-columns: minmax(0, 1fr);
+		height: auto;
+	}
+	.fttr-topology .topo-panel {
+		height: auto;
+		max-height: none;
+		overflow: visible;
+		scrollbar-gutter: auto;
+		border-left: 0;
+		border-top: 1px solid var(--topo-border);
+	}
+	.fttr-topology .topo-viewport-wrap {
+		min-height: 460px;
+	}
+}
+@media (max-width: 480px) {
+	.fttr-topology .topo-count {
+		padding: 6px 9px;
+	}
+	.fttr-topology .topo-count strong {
+		font-size: 17px;
+	}
+	.fttr-topology .topo-viewport-wrap {
+		min-height: 380px;
+	}
+	.fttr-topology .topo-toolbar {
+		gap: 4px;
+	}
+	.fttr-topology .topo-search {
+		min-width: 0;
+		width: 100%;
+	}
+}
+@media (pointer: coarse) {
+	.fttr-topology .topo-pan-toggle {
+		display: inline-flex;
+	}
+	.fttr-topology .topo-viewport:not(.is-pan-mode),
+	.fttr-topology .topo-viewport:not(.is-pan-mode) * {
+		/* biome-ignore lint/complexity/noImportantStyles: Override G6's inline touch-action so the page can scroll. */
+		touch-action: pan-y !important;
+	}
+	.fttr-topology .topo-viewport.is-pan-mode,
+	.fttr-topology .topo-viewport.is-pan-mode * {
+		/* biome-ignore lint/complexity/noImportantStyles: Keep panning enabled over G6's inline canvas and node styles. */
+		touch-action: none !important;
+	}
+	.fttr-topology pre {
+		max-height: none;
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	.fttr-topology * {
+		/* biome-ignore lint/complexity/noImportantStyles: Reduced motion must override transitions from components and themes. */
+		transition: none !important;
+	}
+}

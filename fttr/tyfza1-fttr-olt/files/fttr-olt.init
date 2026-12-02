@@ -1,0 +1,60 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=15
+USE_PROCD=1
+
+start_service() {
+	# 1. Load kernel module if not already loaded (never rmmod online)
+	if ! grep -q '^tyfza1_fttr_ni ' /proc/modules 2>/dev/null; then
+		[ -f /usr/lib/fttr/tyfza1-fttr-ni.ko ] && insmod /usr/lib/fttr/tyfza1-fttr-ni.ko 2>/dev/null
+	fi
+
+	# 2. Ensure per-device optical calibration exists
+	if [ ! -f /usr/lib/fttr/rtkoltbosa_k.bin ] && [ -x /usr/libexec/tyfza1-factory-source ]; then
+		/usr/libexec/tyfza1-factory-source extract /usr/lib/fttr/rtkoltbosa_k.bin >/dev/null 2>&1
+	fi
+
+	# 3. Cold-boot OR warm-reboot Cane FPGA + RTL9617C Port 6 SerDes/XGE6 bring-up
+	# Note: on SoC warm reboot, Cane FPGA keeps 0x0=0x24022300 while RTL9617C Port 6
+	# XGE6 MAC/SerDes (0x4f430b2a8) resets; check BOTH before skipping fttr_link_repair.
+	fpga_ver=$(/usr/lib/fttr/fpga_tool r 0x0 2>/dev/null | awk '{print $NF}')
+	xge6_cfg=$(devmem 0x4f430b2a8 32 2>/dev/null)
+	if [ -z "$fpga_ver" ] || [ "$fpga_ver" = "0x00000000" ] || [ "$fpga_ver" = "0xffffffff" ] || [ "$xge6_cfg" != "0x900000FF" ]; then
+		if [ -x /usr/lib/fttr/fttr_link_repair ]; then
+			rm -f /tmp/fttr-bringup.log
+			/usr/lib/fttr/fttr_link_repair >/tmp/fttr-bringup.log 2>&1 &
+			lr_pid=$!
+			i=0
+			while [ "$i" -lt 20 ] && kill -0 "$lr_pid" 2>/dev/null; do
+				grep -q 'ONLINE - STATE O5' /tmp/fttr-bringup.log 2>/dev/null && break
+				sleep 1
+				i=$((i + 1))
+			done
+			kill "$lr_pid" 2>/dev/null || true
+		fi
+	fi
+	brctl delif br-lan fttr0 2>/dev/null || true
+	devmem 0x4f430b200 32 0x0000000C >/dev/null 2>&1
+
+	# 4. Configure uplink LOS red LED blink when pon0 has no carrier
+	if [ -d /sys/class/leds/LED_LOS ]; then
+		carrier=$(cat /sys/class/net/pon0/carrier 2>/dev/null || echo 0)
+		if [ "$carrier" != "1" ]; then
+			echo timer > /sys/class/leds/LED_LOS/trigger 2>/dev/null
+			echo 120 > /sys/class/leds/LED_LOS/delay_on 2>/dev/null
+			echo 120 > /sys/class/leds/LED_LOS/delay_off 2>/dev/null
+		else
+			echo none > /sys/class/leds/LED_LOS/trigger 2>/dev/null
+			echo 0 > /sys/class/leds/LED_LOS/brightness 2>/dev/null
+		fi
+	fi
+
+	# 5. Launch native Rust openwrt-fttr daemon (platform-tianyi-tyfza1)
+	procd_open_instance fttrd
+	procd_set_param command /usr/sbin/fttrd
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

@@ -1,0 +1,133 @@
+.hl202-management .hl202-device-card {
+	padding: 12px 16px;
+	border: 1px solid rgba(127, 140, 141, 0.2);
+	border-radius: 6px;
+	background: rgba(127, 140, 141, 0.04);
+	margin-top: 10px;
+	margin-bottom: 0;
+}
+
+.hl202-management .hl202-card-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 12px;
+}
+
+.hl202-management .hl202-device-title {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
+
+.hl202-management .hl202-device-badges {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+}
+
+.hl202-management .cbi-tabmenu {
+	margin-top: 14px;
+	margin-bottom: 0;
+	user-select: none;
+}
+
+.hl202-management #hl202-panels-container > .cbi-section {
+	margin-top: 0;
+	border-top-left-radius: 0;
+}
+
+.hl202-management .hl202-terminal {
+	background: #1e1e1e;
+	color: #d4d4d4;
+	font-family: Consolas, Monaco, "Courier New", monospace;
+	border: 1px solid #333;
+	border-radius: 4px;
+	box-sizing: border-box;
+}
+
+.hl202-management .hl202-terminal-textarea {
+	width: 100%;
+	padding: 10px 12px;
+	background: transparent;
+	color: inherit;
+	font-family: inherit;
+	font-size: 90%;
+	border: none;
+	resize: vertical;
+	outline: none;
+	line-height: 1.45;
+}
+
+.hl202-management .hl202-terminal-output {
+	background: #141414;
+	color: #38ef7d;
+	font-family: Consolas, Monaco, "Courier New", monospace;
+	font-size: 88%;
+	padding: 12px 14px;
+	border-radius: 4px;
+	border: 1px solid #2a2a2a;
+	max-height: 28rem;
+	overflow: auto;
+	white-space: pre-wrap;
+	word-break: break-all;
+	line-height: 1.4;
+	margin-top: 8px;
+}
+
+.hl202-management .hl202-snippets {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 8px;
+}
+
+.hl202-management .hl202-snippet-tag {
+	font-size: 80%;
+	padding: 2px 8px;
+	border-radius: 3px;
+	border: 1px solid rgba(127, 140, 141, 0.35);
+	background: rgba(127, 140, 141, 0.08);
+	color: inherit;
+	cursor: pointer;
+	transition: all 0.15s ease;
+}
+
+.hl202-management .hl202-snippet-tag:hover {
+	background: rgba(52, 152, 219, 0.15);
+	border-color: rgba(52, 152, 219, 0.4);
+	color: #2980b9;
+}
+
+.hl202-management .fttr-btn-subtle {
+	font-size: 82%;
+	padding: 2px 8px;
+	border: 1px solid rgba(127, 140, 141, 0.35);
+	background: transparent;
+	color: inherit;
+	border-radius: 4px;
+	cursor: pointer;
+	text-decoration: none;
+}
+
+.hl202-management .fttr-btn-subtle:hover {
+	background: rgba(52, 152, 219, 0.1);
+	border-color: rgba(52, 152, 219, 0.4);
+	color: #2980b9;
+}
+
+.hl202-management :is(.cbi-dropdown, .fluent-custom-select) {
+	width: 100%;
+	max-width: 100%;
+	/* biome-ignore lint/complexity/noImportantStyles: Allow LuCI dropdowns to shrink despite theme minimum widths. */
+	min-width: 0 !important;
+	box-sizing: border-box;
+}
+
+.hl202-management :is(.cbi-dropdown, .fluent-custom-select) > ul > li {
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
