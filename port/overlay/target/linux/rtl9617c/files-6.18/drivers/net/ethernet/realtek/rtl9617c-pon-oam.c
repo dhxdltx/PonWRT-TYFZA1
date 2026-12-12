@@ -224,7 +224,7 @@ static void rtl_oam_wake(struct rtl9617c_ni_endpoint *endpoint)
 
 void rtl_pon_oam_carrier(struct rtl9617c_pon *pon)
 {
-	u32 status = readl(pon->mac + 0x10);
+	u32 status = pon->traffic_enabled && pon->mpcp_enabled ? readl(pon->mac + 0x10) : 0;
 	bool synced = !(status & BIT(0)) &&
 		(status & (pon->mode == RTL_PON_EPON_1G ? BIT(2) : BIT(1)));
 	u32 available = pon->registered & ~pon->epon_offline_pending;

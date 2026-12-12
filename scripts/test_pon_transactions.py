@@ -13,7 +13,7 @@ relative = Path('port/overlay/target/linux/rtl9617c/files-6.18/drivers/net/ether
 headers = root / relative
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--revision')
-parser.add_argument('--case', choices=('transactions', 'address', 'serdes-sync'), action='append')
+parser.add_argument('--case', choices=('transactions', 'address', 'serdes-sync', 'mpcp'), action='append')
 args = parser.parse_args()
 
 
@@ -68,10 +68,14 @@ struct rtl9617c_pon {
     u32 registered,waiting,serdes_status;int sync_result,serdes_error,mpcp_irq,cleanup_error,policy_error;
     uint64_t epon_epoch,epon_llid_epoch[32];
     u32 epon_crypto_llids,epon_sync_failures;
-    u32 epon_holdover_active,epon_offline_pending;
+    u32 last_mpcp_irq,register_frames,epon_llid_cleanup,epon_rx_resets,registration_attempts;
+    u32 last_optical_irq,optical_irq_count,mpcp_irq_count;
+    void *optical_irq;
+    int epon_llid_cleanup_error;
+    u32 epon_holdover_active,epon_offline_pending,epon_holdover_enabled,epon_holdover_ms[32];
     int epon_holdover_error;
     unsigned int epon_tx_action;
-    unsigned long epon_health_at;
+    unsigned long epon_health_at,epon_holdover_start[32];
     int *tx_disable;
     unsigned int llid_count,los_invert,profile_rows;u8 onu_mac[6];
     struct rtl_mpcp_backoff backoff;struct delayed_work mpcp_work,serdes_work,epon_tx_work,epon_holdover_work;
@@ -108,10 +112,17 @@ static void schedule_delayed_work(struct delayed_work *work,unsigned int delay) 
 #define msleep(ms) ((void)0)
 #define udelay(us) ((void)0)
 #define dev_info(...) ((void)0)
-static u32 readl(const void *p) {u32 value;memcpy(&value,p,4);return value;}
+static bool mac_blocked,csr_stuck;
+static void check_access(const void *p) {
+    assert(!mac_blocked || (uintptr_t)p-(uintptr_t)current->mac>=0x3000);
+    assert(!csr_stuck || (uintptr_t)p-(uintptr_t)current->mac-0xa000>=0x1000);
+}
+static u32 readl(const void *p) {check_access(p);u32 value;memcpy(&value,p,4);return value;}
 static void writel(u32 value,void *p) {
+    check_access(p);
     if(current && p==current->control) {
         u32 previous=readl(p);
+        if(csr_stuck)value&=~BIT(2);
         if((previous&BIT(8)) && !(value&BIT(8))) {stale_puc=0;data_resets++;}
         if((previous&BIT(9)) && !(value&BIT(9)))stale_pdc=0;
     }
@@ -130,7 +141,10 @@ static int request_firmware_direct(const struct firmware **fw,const char *name,v
 static void release_firmware(const struct firmware *fw) {assert(fw==&firmware);}
 static int rtl_pon_profile_validate(const struct firmware *fw) {(void)fw;return 0;}
 static void rtl_pon_profile_load(struct rtl9617c_pon *pon,const struct firmware *fw) {(void)fw;pon->profile_rows=1;}
-static int rtl_pon_burst_polarity(struct rtl9617c_pon *pon,unsigned int page) {(void)pon;(void)page;return 0;}
+static int polarity_error;
+static int rtl_pon_burst_polarity(struct rtl9617c_pon *pon,unsigned int page) {
+    (void)page;assert(!(readl(pon->serdes_init)&BIT(5)));return polarity_error;
+}
 static void rtl_pon_gearbox_release(struct rtl9617c_pon *pon) {pon->gearbox_ready=true;}
 static int rtl_pon_epon_traffic_locked(struct rtl9617c_pon *pon,bool enable) {
     assert(!enable);pon->traffic_enabled=false;
@@ -162,7 +176,7 @@ int main(void) {
     for(unsigned int mode=RTL_PON_GPON;mode<RTL_PON_MODE_COUNT;mode++) {
         pon.mode=RTL_PON_EPON_D10G;pon.mac_prepared=true;pon.mpcp_enabled=pon.mpcp_configured=true;
         pon.mpcp_work.pending=true;pon.fe_enabled=true;top[1]=1;window=attempted=finished=false;
-        control=0x30f;stale_puc=0xdeadbeef;stale_pdc=0xcafebabe;
+        control=0x30f;epon=0x200ef;stale_puc=0xdeadbeef;stale_pdc=0xcafebabe;
         assert(pthread_create(&starter,NULL,concurrent_start,&pon)==0);
         assert(rtl_pon_serdes_configure(&pon,mode)==0);
         assert(pthread_join(starter,NULL)==0);
@@ -186,6 +200,23 @@ int main(void) {
     assert(rtl_pon_serdes_configure(&pon,RTL_PON_EPON_D10G)==-ENOMEM);
     assert(pon.mode==RTL_PON_XGSPON && !pon.fe_enabled && pon.serdes_error==-ENOMEM);
     assert(stale_puc==0x1234 && stale_pdc==0x5678 && control==0x30e && data_resets==4);
+    pon.policy_error=0;
+    for(unsigned int mode=RTL_PON_EPON_D10G;mode<=RTL_PON_EPON_BI10G;mode++) {
+        for(unsigned int power=0;power<2;power++) {
+            u32 initial=BIT(4)|(power<<5);
+            serdes=initial;polarity_error=-ETIMEDOUT;
+            assert(rtl_pon_serdes_configure(&pon,mode)==-ETIMEDOUT);
+            assert(serdes==initial && !pon.serdes_configured && !pon.serdes_work.pending);
+            assert(pon.serdes_error==-ETIMEDOUT && !pon.gearbox_ready && !pon.mac_prepared);
+            polarity_error=0;
+            csr_stuck=true;
+            assert(rtl_pon_serdes_configure(&pon,mode)==-EIO);
+            assert(serdes==initial && !pon.serdes_configured && !pon.serdes_work.pending);
+            csr_stuck=false;
+            assert(!rtl_pon_serdes_configure(&pon,mode));
+            assert(serdes==(initial|BIT(5)) && pon.serdes_configured && pon.serdes_work.pending);
+        }
+    }
     puts("Actual SerDes/MPCP transaction: concurrent restart blocked; old PUC/PDC reset before mode handoff; failed FE/NI cleanup preserves old mode and hardware ownership");
     pthread_mutex_destroy(&pon.lock.native);pthread_mutex_destroy(&pon.control_lock.native);
 }
@@ -196,6 +227,113 @@ sync_model = r'''
 struct work_struct {int unused;};
 #define to_delayed_work(p) ((struct delayed_work *)(p))
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
+'''
+mpcp_model = r'''
+#define time_after_eq(now,until) ((long)((now)-(until))>=0)
+#define time_before(now,until) ((long)((now)-(until))<0)
+#define MAX_JIFFY_OFFSET (1UL<<30)
+#define min(left,right) ((left)<(right)?(left):(right))
+#define mod_delayed_work(queue,work,delay) schedule_delayed_work(work,delay)
+#define cancel_delayed_work(work) ((work)->pending=false)
+#define FIELD_GET(mask,value) (((value)&(mask))>>__builtin_ctz(mask))
+#define dev_err_ratelimited(...) ((void)0)
+#define usleep_range(low,high) ((void)0)
+#define U32_MAX UINT32_MAX
+#define INIT_DELAYED_WORK(work,callback) ((work)->pending=false)
+#define devm_request_threaded_irq(dev,irq,handler,thread,flags,name,data) 0
+static void rtl_pon_epon_tx_init(struct rtl9617c_pon *pon){}
+typedef int irqreturn_t;
+enum {IRQ_NONE,IRQ_HANDLED};
+static int cleanup_error;
+static unsigned int resets,refreshes;
+static int rtl_mpcp_remove_mac(struct rtl9617c_pon *pon,unsigned int channel){return cleanup_error;}
+static void rtl_mpcp_registration_event(struct rtl9617c_pon *pon,u32 mask){}
+static void rtl_pon_pdc_refresh(struct rtl9617c_pon *pon){refreshes++;}
+static int rtl_pon_epon_pm(struct rtl9617c_pon *pon,unsigned long long *counters){return 0;}
+static void rtl_epon_link_events(struct rtl9617c_pon *pon){assert(pon->mpcp_enabled);}
+static void rtl_pon_xgpon_optical_irq(struct rtl9617c_pon *pon,u32 optical){assert(0);}
+static void rtl_pon_xgpon_irq(struct rtl9617c_pon *pon){assert(0);}
+static void rtl_pon_gpon_irq(struct rtl9617c_pon *pon){assert(0);}
+static void mpcp_update(void *address,u32 mask,u32 value){
+ if(address==current->mac+0x14c0 && (value&BIT(7)))resets++;
+ rtl_pon_update(address,mask,value);
+}
+#define rtl_pon_update mpcp_update
+static void mpcp_write(u32 value,void *address){
+ if(address==current->mac+MPCP_IRQ || address==current->optical_irq || address==current->top_irq)
+  value=readl(address)&~value;
+ writel(value,address);
+}
+#define writel mpcp_write
+'''
+mpcp_test = r'''
+int main(void){
+ for(unsigned mode=RTL_PON_EPON_1G;mode<=RTL_PON_EPON_BI10G;mode++){
+  u32 mac[0xc000/4]={},top[2]={},optical[2]={},control=0,epon=0x30000;
+  struct rtl9617c_pon pon={.mode=mode,.llid_count=1,.mac=mac,.top_irq=top,.optical_irq=optical,
+   .control=&control,.epon_control=&epon,.onu_mac={2,1,2,3,4,5}};
+  current=&pon;jiffies=0;assert(!pthread_mutex_init(&pon.lock.native,NULL));
+  struct work_struct *work=(struct work_struct *)&pon.mpcp_work;
+  pon.control_lock.held=true;
+  mac_blocked=true;
+  assert(!rtl_pon_mpcp_init(&pon,24) && top[1]==BIT(3));
+  pon.mac_prepared=true;
+  for(unsigned bit=0;bit<9;bit++){
+   if(bit==4)continue;
+   control=bit==8?0x30e:0x30f;epon=0x200ef&~BIT(bit);
+   pon.registered=pon.waiting=1;
+   assert(!rtl_pon_mpcp_stop_locked(&pon) && !pon.registered && !pon.waiting);
+   assert(rtl_pon_mpcp_configure_locked(&pon)==-EAGAIN && !pon.mpcp_enabled);
+  }
+  mac_blocked=false;control=0x30f;epon=0x200ef;
+  mac[MPCP_10G/4]=0x10000e06;
+  assert(!rtl_pon_mpcp_configure_locked(&pon) && pon.mpcp_enabled && pon.waiting==1);
+  assert(mac[MAC_HIGH/4]==0x0201 && mac[MAC_LOW/4]==0x02030405);
+  assert(mac[MPCP_10G/4]==0x10000c06 && mac[MPCP_IE/4]==MPCP_EVENT_MASK);
+  assert(!rtl_pon_mpcp_stop_locked(&pon) && !mac[MPCP_IE/4] && mac[OFFLINE/4]==1);
+  assert(!rtl_pon_mpcp_configure_locked(&pon) && !mac[OFFLINE/4]);
+  mac[0x10/4]=mode==RTL_PON_EPON_1G?BIT(1):BIT(2);
+  rtl_mpcp_work(work);assert(pon.waiting==1 && !pon.registration_attempts && !mac[MPCP_START/4]);
+  mac[0x10/4]=mode==RTL_PON_EPON_1G?BIT(2):BIT(1);
+  rtl_mpcp_work(work);assert(pon.registration_attempts==1 && mac[MPCP_START/4]==1);
+  mac[REGISTER_STATUS/4]=1;mac[MPCP_IRQ/4]=BIT(0);
+  rtl_mpcp_work(work);assert(pon.registered==1 && !pon.waiting);
+  pon.epon_crypto_llids=1;
+  mac[0x14c0/4]=0x12340000;
+  for(unsigned flags=0;flags<=12;flags+=4){
+   resets=0;mac[MPCP_IRQ/4]=flags;
+   rtl_mpcp_work(work);
+   assert(resets==(mode!=RTL_PON_EPON_1G && (flags&BIT(2))));
+   assert(!mac[MPCP_IRQ/4] && mac[0x14c0/4]==0x12340000 && pon.registration_attempts==1);
+  }
+  pon.epon_crypto_llids=0;resets=0;mac[MPCP_IRQ/4]=BIT(2);
+  rtl_mpcp_work(work);assert(!resets);
+  mac[0x10/4]|=BIT(0);rtl_mpcp_work(work);
+  assert(pon.registered && pon.epon_holdover_active && pon.epon_holdover_work.pending);
+  jiffies=199;mac[0x10/4]&=~BIT(0);rtl_mpcp_work(work);
+  assert(pon.registered && !pon.epon_holdover_active && !pon.epon_holdover_work.pending);
+  jiffies=200;mac[0x10/4]|=BIT(0);rtl_mpcp_work(work);
+  jiffies=400;rtl_mpcp_work(work);
+  assert(pon.epon_holdover_error==-ETIMEDOUT && pon.epon_offline_pending && mac[OFFLINE/4]==1);
+  mac[REGISTER_STATUS/4]=0;rtl_mpcp_work(work);
+  assert(!pon.epon_offline_pending && !pon.epon_holdover_error && pon.waiting==1 && pon.registration_attempts==1);
+  mac[0x10/4]&=~BIT(0);mac[RTL_MPCP_PACKET_FLAG/4]=4U<<16;
+  mac[MPCP_IRQ/4]=BIT(1);mac[MPCP_START/4]=1;jiffies=500;
+  rtl_mpcp_work(work);assert(pon.backoff.nacks==1 && !mac[MPCP_START/4]);
+  jiffies=60499;rtl_mpcp_work(work);assert(pon.registration_attempts==1);
+  jiffies=60500;pon.epon_llid_cleanup=1;cleanup_error=-EIO;
+  rtl_mpcp_work(work);assert(pon.registration_attempts==1 && pon.epon_llid_cleanup_error==-EIO);
+  cleanup_error=0;rtl_mpcp_work(work);assert(pon.registration_attempts==2 && mac[MPCP_START/4]==1 && !mac[OFFLINE/4]);
+  mac[REGISTER_STATUS/4]=1;rtl_mpcp_work(work);assert(!pon.waiting && pon.registration_attempts==2);
+  for(unsigned enabled=0;enabled<2;enabled++)for(unsigned combined=0;combined<2;combined++){
+   pon.mpcp_enabled=pon.mac_prepared=enabled;refreshes=0;
+   top[0]=top[1]=BIT(3)|combined;optical[0]=optical[1]=BIT(1);
+   assert(rtl_mpcp_irq_thread(0,&pon)==IRQ_HANDLED && !optical[0] && !top[0] && refreshes==enabled);
+  }
+  pthread_mutex_destroy(&pon.lock.native);
+ }
+ puts("MPCP: reset gates, initial registration, GATE and MPCP timers, LOS holdover, NACK expiry, LLID cleanup, retry and inactive optical IRQ passed");
+}
 '''
 sync_test = r'''
 int main(void) {
@@ -315,10 +453,14 @@ controller = read('rtl9617c-pon.c')
 serdes = read('rtl9617c-pon-serdes.c')
 mpcp = read('rtl9617c-pon-mpcp.c')
 oam = read('rtl9617c-pon-oam.c')
+epon = read('rtl9617c-pon-epon.c')
+if 'bool rtl_pon_epon_ready(' in epon:
+    common += re.search(r'^#define EPON_RESET_N .*$', epon, re.M).group() + '\n'
+    common += function(epon, 'rtl_pon_epon_ready')
 records = []
 with tempfile.TemporaryDirectory(prefix='control-tests-', dir=root / 'artifacts') as directory:
     directory = Path(directory)
-    for case in args.case or ['transactions', 'address']:
+    for case in args.case or ['transactions', 'address', 'mpcp']:
         if case == 'transactions':
             constants = '\n'.join(re.findall(r'^#define .*$', serdes + '\n' + mpcp, re.M))
             definitions = function(mpcp, 'rtl_pon_llid_mask')
@@ -330,6 +472,12 @@ with tempfile.TemporaryDirectory(prefix='control-tests-', dir=root / 'artifacts'
                     definitions += function(controller, 'rtl_pon_stop_locked')
                 definitions += function(controller, 'rtl_pon_mpcp_configure') + function(controller, 'rtl_pon_serdes_configure')
             source = common + constants + '\n' + definitions + transaction_test
+        elif case == 'mpcp':
+            constants = '\n'.join(re.findall(r'^#define .*$', mpcp, re.M))
+            names = ('rtl_pon_llid_mask', 'rtl_mpcp_read', 'rtl_mpcp_write', 'rtl_mpcp_holdover', 'rtl_mpcp_refresh',
+                     'rtl_mpcp_work', 'rtl_mpcp_irq_thread', 'rtl_pon_mpcp_init',
+                     'rtl_pon_mpcp_stop_locked', 'rtl_pon_mpcp_configure_locked')
+            source = common + sync_model + constants + '\n' + mpcp_model + ''.join(function(mpcp, name) for name in names) + mpcp_test
         elif case == 'serdes-sync':
             constants = '\n'.join(re.findall(r'^#define .*$', serdes, re.M))
             source = common + sync_model + constants + '\n' + function(serdes, 'rtl_pon_serdes_work') + sync_test
@@ -354,5 +502,5 @@ with tempfile.TemporaryDirectory(prefix='control-tests-', dir=root / 'artifacts'
 if not args.revision:
     (root / 'logs/pon-control-transaction-tests.json').write_text(json.dumps({'tests':records,
         'production_source_sha256':{name:hashlib.sha256(read(name).encode()).hexdigest() for name in (
-            'rtl9617c-pon.c','rtl9617c-pon-serdes.c','rtl9617c-pon-mpcp.c','rtl9617c-pon-oam.c')},
+            'rtl9617c-pon.c','rtl9617c-pon-serdes.c','rtl9617c-pon-mpcp.c','rtl9617c-pon-epon.c','rtl9617c-pon-oam.c')},
         'sanitizers':['ASan','UBSan'],'hardware_access':False},indent=2)+'\n')

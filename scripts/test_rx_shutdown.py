@@ -58,7 +58,7 @@ static void lock(struct spinlock *p) {
   assert(!pthread_mutex_unlock(&gate));
  } else if(scenario==2) wait_for_stop();
  assert(!pthread_mutex_lock(&p->mutex));held=true;
- if(!closing && scenario==3) {
+ if(!closing && (scenario==3 || scenario==4)) {
   assert(!pthread_mutex_lock(&gate));window=true;signal_event();
   while(!attempted)wait_event();
   assert(!pthread_mutex_unlock(&gate));
@@ -112,6 +112,10 @@ static int napi_complete_done(struct napi_struct *napi,int count) {
  if(scenario==1) wait_for_stop();
  return 1;
 }
+static bool __attribute__((unused)) napi_is_scheduled(struct napi_struct *napi) {
+ (void)napi;assert(held && irq_off);
+ return scenario==4;
+}
 '''
 test += stop + '\nstatic int poll_completion(struct rtl_xram *priv,int budget) {\nstruct napi_struct *napi=&priv->napi;int packets=0;\n' + branch + '\nreturn packets;\n}\n'
 test += r'''
@@ -130,8 +134,8 @@ static void *close_engine(void *arg) {
 }
 int main(void) {
  unsigned cases=0;
- for(unsigned repeat=0;repeat<25;repeat++)for(unsigned index=0;index<4;index++) {
-  scenario=(index+1)%4;
+ for(unsigned repeat=0;repeat<25;repeat++)for(unsigned index=0;index<5;index++) {
+  scenario=(index+1)%5;
   struct rtl_xram priv={.qm_rx=true,.dma_tx=true,.rx_active=true,.mask=255,.dma=1};
   pthread_t closer;
   owned=poll_live=true;window=attempted=masked=sync_wait=finished=false;
@@ -145,7 +149,7 @@ int main(void) {
   assert(rearms==(scenario==3));
   assert(!pthread_mutex_destroy(&priv.rx_lock.mutex));cases++;
  }
- printf("NI stop/poll: %u controlled races passed (stop during RX, completion, before rearm, during rearm; reopen after tail)\n",cases);
+ printf("NI stop/poll: %u controlled races passed including reschedule before IRQ rearm and reopen after poll tail\n",cases);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='rx-stop-test-') as directory:

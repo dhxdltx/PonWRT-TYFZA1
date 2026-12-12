@@ -48,6 +48,7 @@ struct rtl_qm_rx {
 	bool profile;
 	u64 host_poll_ns, host_polls, wifi_forwarded, wifi_missed, wifi_copy_bytes;
 	u64 wifi_copy_ns, wifi_dispatch_ns;
+	u64 rx_drop_alloc, rx_drop_wifi, rx_drop_source, rx_drop_lan;
 };
 
 int rtl_qm_rx_alloc(struct device *dev, struct rtl_qm_rx *rx);

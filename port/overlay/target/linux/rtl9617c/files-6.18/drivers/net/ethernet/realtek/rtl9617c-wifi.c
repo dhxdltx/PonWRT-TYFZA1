@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <net/cfg80211.h>
+#include <net/ip.h>
 #include <net/netdev_rx_queue.h>
 #include <net/rps.h>
 #include "rtl9617c-ni.h"
@@ -64,7 +65,8 @@ static unsigned int wifi_ingress(void *private, struct sk_buff *skb,
 	}
 	if (protocol == htons(ETH_P_IP)) {
 		struct iphdr header, *ip = skb_header_pointer(skb, offset, sizeof(header), &header);
-		if (!ip || (ip->protocol != IPPROTO_TCP && ip->protocol != IPPROTO_UDP)) return NF_ACCEPT;
+		if (!ip || ip_is_fragment(ip) ||
+		    (ip->protocol != IPPROTO_TCP && ip->protocol != IPPROTO_UDP)) return NF_ACCEPT;
 	} else if (protocol == htons(ETH_P_IPV6)) {
 		struct ipv6hdr header, *ip = skb_header_pointer(skb, offset, sizeof(header), &header);
 		if (!ip || (ip->nexthdr != IPPROTO_TCP && ip->nexthdr != IPPROTO_UDP)) return NF_ACCEPT;

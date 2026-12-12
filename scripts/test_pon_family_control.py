@@ -53,6 +53,7 @@ struct rtl9617c_pon {
  unsigned int xgpon_enabled, xgpon_omcc_ready, xgpon_omcc_id, xgpon_key_ready, xgpon_key_state;
  unsigned int xgpon_active_key, xgpon_recover, xgpon_last_transitions, xgpon_last_irq;
  int xgpon_activation_error;
+ struct { int error; } xgpon_aes;
  unsigned long long xgpon_irq_count, xgpon_key_reports, xgpon_key_tk4, xgpon_key_tk5, xgpon_deactivations;
  unsigned long long xgpon_mac_resets, dying_gasp_tx;
  unsigned int xgpon_reset_reason, xgpon_health_matches;

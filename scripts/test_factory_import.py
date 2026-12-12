@@ -82,6 +82,22 @@ for family, speed, mode in (('1', '0', 'gpon'), ('1', '1', 'xgpon'),
     assert f"option mode '{mode}'" in (imported / 'var/run/tyfza1-factory/pon_factory').read_text()
 print('Factory protocol: all six OEM family/speed mappings imported')
 
+for case, address, missing in (
+    ('colon', '02:11:22:33:44:56', None),
+    ('no-vendor', '021122334456', 'PON_VENDOR_ID'),
+    ('no-model', '021122334456', 'EPON_ONU_MODEL'),
+):
+    values = {key: value for key, value in fields.items() if key != missing}
+    config = ('<Config><chain chainName="EPON_LLID_TBL">'
+              f'<Value Name="macAddr" Value="{address}"/></chain></Config>')
+    result, _, imported = invoke('factory.uc', 'd10g-' + case, values, valid_bosa, config)
+    identity_text = (imported / 'var/run/tyfza1-factory/pon_factory').read_text()
+    assert "option onu_mac '02:11:22:33:44:56'" in identity_text, (case, result.stderr)
+    assert result.returncode == 0, result.stderr
+    assert ("option vendor_id 'TEST'" in identity_text) == (missing != 'PON_VENDOR_ID')
+    assert ("option oam_model 'TYFZ'" in identity_text) == (missing != 'EPON_ONU_MODEL')
+print('10G EPON retains LLID0 MAC independently of OAM vendor and model')
+
 # Stock PON_MODE=0 selects Active Ethernet, independently of PON_SPEED.
 # It must not abort storage migration or invent a GPON/EPON protocol.
 for speed in ('0', '1', '2'):
@@ -122,9 +138,10 @@ for family, speed, mode in (('1', '0', 'gpon'), ('1', '1', 'xgpon'), ('1', '2', 
         identity_text = (imported / 'var/run/tyfza1-factory/pon_factory').read_text()
         assert "option serial_number 'TEST12345678'" in identity_text
         assert 'option onu_mac' not in identity_text
-bad_mac = '<Config><chain chainName="EPON_LLID_TBL"><Value Name="macAddr" Value="bad"/></chain></Config>'
-result, _, _ = invoke('factory.uc', 'invalid-epon-mac', dict(fields, PON_MODE='1', PON_SUB_MODE='0'), valid_bosa, bad_mac)
-assert result.returncode != 0
+for address in ('bad', '02:1122:33:44:56', '01:11:22:33:44:56', '00:00:00:00:00:00'):
+    bad_mac = f'<Config><chain chainName="EPON_LLID_TBL"><Value Name="macAddr" Value="{address}"/></chain></Config>'
+    result, _, _ = invoke('factory.uc', 'invalid-epon-mac', dict(fields, PON_MODE='1', PON_SUB_MODE='0'), valid_bosa, bad_mac)
+    assert result.returncode != 0
 print('ITU empty EPON table accepted; EPON missing identity and malformed supplied MAC rejected')
 
 for case, bosa, identity in (('short-bosa', b'bad', True), ('extended-bosa', valid_bosa + b'original suffix', True),

@@ -45,6 +45,8 @@ function array_bytes(key, count) {
 }
 
 function mac(text) {
+	if (match(text, /^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/))
+		text = replace(text, /:/g, '');
 	if (!match(text, /^[0-9a-fA-F]{12}$/) || (int(substr(text, 0, 2), 16) & 1) || text == '000000000000')
 		die('Invalid factory MAC');
 	return join(':', map(match(text, /../g), entry => entry[0]));
@@ -140,18 +142,16 @@ try {
 	const remainder = start < 0 ? '' : substr(cs, start);
 	const llid = start < 0 ? '' : substr(remainder, 0, index(remainder, '</chain>'));
 	// ITU factory configurations can have an empty EPON LLID table.
-	if (substr(identity.mode || '', 0, 4) == 'epon' || optional_field(llid, 'macAddr') != '') {
-		const epon = {
-			onu_mac: mac(field(llid, 'macAddr')),
-			vendor_id: field(hs, 'PON_VENDOR_ID'),
-			oam_model: field(hs, 'EPON_ONU_MODEL')
-		};
-		for (let key, value in epon) identity[key] = value;
-	}
+	if (substr(identity.mode || '', 0, 4) == 'epon' || optional_field(llid, 'macAddr') != '')
+		identity.onu_mac = mac(field(llid, 'macAddr'));
 } catch (e) {
 	warn('Factory EPON identity: ' + e.message + '\n');
 	failed = true;
 }
+const vendor = optional_field(hs, 'PON_VENDOR_ID');
+const model = optional_field(hs, 'EPON_ONU_MODEL');
+if (vendor != '') identity.vendor_id = substr(vendor, 0, 4);
+if (model != '') identity.oam_model = substr(model, 0, 4);
 let config = "config pon 'pon'\n";
 for (let key, value in identity)
 	config += sprintf("\toption %s '%s'\n", key, replace(value, /'/g, "'\\''"));

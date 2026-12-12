@@ -6,7 +6,7 @@ root=Path(__file__).resolve().parents[1]
 relative='port/overlay/target/linux/rtl9617c/files-6.18/drivers/net/ethernet/realtek/rtl9617c-qm.c'
 before='--before' in sys.argv
 source=subprocess.check_output(['git','show','0a90b2739755574c5f5ed46950919dd4eb67a22a:'+relative],cwd=root,text=True) if before else (root/relative).read_text()
-a=source.index('static void rtl_qm_rx_retire(') if 'static void rtl_qm_rx_retire(' in source else source.index('int rtl_qm_rx_poll(')
+a=source.index('static void rtl_qm_rx_retire') if 'static void rtl_qm_rx_retire' in source else source.index('int rtl_qm_rx_poll(')
 b=source.index('\nssize_t rtl_qm_rx_state(',a)
 out=root/'artifacts/test-ni-rx-credit'/('before' if before else 'after');out.mkdir(parents=True,exist_ok=True)
 common=r'''
@@ -39,11 +39,10 @@ typedef uint8_t u8;typedef uint16_t u16;typedef uint32_t u32;typedef uint64_t u6
 #define round_up(x,a) (((x)+(a)-1)&~((a)-1))
 #define ALIGN(x,a) round_up(x,a)
 #define prefetch(p) ((void)(p))
-#define RTL_QM_RING_BYTES 1024
-#define RTL_QM_COMMAND_BYTES 8
 #define RTL_QM_VOQS 8
 #include "rtl9617c-qm-layout.h"
-#define RTL_QM_MEMORY_BYTES (8192+512*2048)
+#define RX_DATA_OFFSET (RTL_QM_RING_BYTES*RTL_QM_VOQS)
+#define RTL_QM_MEMORY_BYTES (RX_DATA_OFFSET+RTL_QM_BUFFERS*RTL_QM_BUFFER_BYTES)
 #define EQ_ID 4
 #define EPP_WRITE 0x7000
 #define EPP_READ 0x7100
@@ -59,6 +58,7 @@ struct rtl_qm_rx {
  u32 last_address,last_size,last_header[2],trace[32][7];unsigned trace_count;
  struct rtl_qm_refill refill;struct rtl9617c_ni_wifi_endpoint *wifi[61];struct rtl9617c_ni_endpoint *pon;struct net_device *lan[5];bool profile;
  u64 host_poll_ns,host_polls,wifi_copy_ns,wifi_forwarded,wifi_missed,wifi_copy_bytes,wifi_dispatch_ns;
+ u64 rx_drop_alloc,rx_drop_wifi,rx_drop_source,rx_drop_lan;
 };
 static struct rtl_qm_rx *active;
 static unsigned producer,consumer,drops,kind,delivered,injected;
@@ -70,25 +70,25 @@ static void put(u32 v,void *p){memcpy(p,&v,4);}
 static u64 ktime_get_ns(void){static u64 t;return ++t;}
 static u32 readl(void *p){unsigned r=(u8 *)p-(u8 *)active->ni;
  if(r==0x3218)return 0;if(r==0x659c)return producer!=consumer;
- if(r>=EPP_WRITE&&r<EPP_WRITE+32)return r==EPP_WRITE?(producer%128)*8:0;
+ if(r>=EPP_WRITE&&r<EPP_WRITE+32)return r==EPP_WRITE?(producer%RTL_QM_EPP_ENTRIES)*RTL_QM_COMMAND_BYTES:0;
  assert(false);return 0;}
 static void writel(u32 v,void *p){unsigned r=(u8 *)p-(u8 *)active->ni;
- if(r==EPP_READ){consumer+=((v-(consumer%128)*8)&1023)/8;assert(consumer<=producer);}
+ if(r==EPP_READ){consumer+=((v-consumer*RTL_QM_COMMAND_BYTES)&RTL_QM_EPP_RING_MASK)/RTL_QM_COMMAND_BYTES;assert(consumer<=producer);}
  else assert(r>EPP_READ&&r<EPP_READ+32&&v==0);
 }
 static void dma_sync_single_for_cpu(void *d,dma_addr_t a,unsigned n,int direction){(void)d;
- if(a>=active->ring_dma&&a<active->ring_dma+8192){assert(n&&!(a%64)&&!(n%64)&&a+n<=active->ring_dma+8192&&direction==2);return;}
+ if(a>=active->ring_dma&&a<active->ring_dma+RX_DATA_OFFSET){assert(n&&!(a%64)&&!(n%64)&&a+n<=active->ring_dma+RX_DATA_OFFSET&&direction==2);return;}
  assert(n==2048&&direction==2);}
 static void dma_sync_single_range_for_cpu(void *d,dma_addr_t a,unsigned offset,unsigned n,int direction){
  assert(d==active->device&&a==active->memory_dma&&direction==DMA_FROM_DEVICE);
- unsigned start=(offset-8192)%RTL_QM_BUFFER_BYTES;
- assert(offset>=8192&&offset+n<=RTL_QM_MEMORY_BYTES);
+ unsigned start=(offset-RX_DATA_OFFSET)%RTL_QM_BUFFER_BYTES;
+ assert(offset>=RX_DATA_OFFSET&&offset+n<=RTL_QM_MEMORY_BYTES);
  assert(start>=RTL_QM_HEADROOM&&!(start%L1_CACHE_BYTES)&&n&&!(n%L1_CACHE_BYTES));
  assert(start+n<=RTL_QM_BUFFER_BYTES-RTL_QM_TAILROOM);
 }
 static inline void dma_sync_single_for_device(void *d,dma_addr_t a,unsigned n,int direction){dma_sync_single_for_cpu(d,a,n,direction);}
 static int rtl_qm_try_push(void *context,unsigned address,unsigned eq){struct rtl_qm_rx *rx=context;
- unsigned id=(address-(u32)rx->memory_dma-8192)/2048;
+ unsigned id=(address-(u32)rx->memory_dma-RX_DATA_OFFSET)/RTL_QM_BUFFER_BYTES;
  assert(eq==4&&consumer>id);return 0;}
 static bool rtl_rx_checksum_valid(u32 c,const void *p,unsigned n){(void)c;(void)p;(void)n;return false;}
 static struct sk_buff *napi_alloc_skb(struct napi_struct *n,unsigned length){(void)n;assert(length==64);struct sk_buff *s=calloc(1,sizeof(*s));assert(s);s->data=s->storage;return s;}
@@ -98,11 +98,11 @@ static bool netif_running(struct net_device *d){return d->running;}
 static unsigned eth_type_trans(struct sk_buff *s,struct net_device *d){(void)d;s->data+=14;s->len-=14;return ETH_P_IP;}
 static void packet_bytes(unsigned id,u8 *b){memset(b,0xa5,64);b[0]=2;b[12]=8;b[13]=0;b[14]=0x45;b[23]=17;b[36]=18081>>8;b[37]=18081&255;put(__builtin_bswap32(id),b+42);}
 static void enqueue(unsigned id){
- if(producer-consumer==128){drops++;return;}
- unsigned offset=8192+id*2048,header=kind==1?16:8;u32 h0=kind==2?5U<<18:0,h1=64U<<15|(kind==2?7U<<9:0);
+ if(producer-consumer==RTL_QM_EPP_ENTRIES){drops++;return;}
+ unsigned offset=RX_DATA_OFFSET+id*RTL_QM_BUFFER_BYTES,header=kind==1?16:8;u32 h0=kind==2?5U<<18:0,h1=64U<<15|(kind==2?7U<<9:0);
  put(__builtin_bswap32(h0),active->memory+offset+RTL_QM_HEADROOM);put(__builtin_bswap32(h1),active->memory+offset+RTL_QM_HEADROOM+4);
  packet_bytes(id,active->memory+offset+RTL_QM_HEADROOM+header);
- void *entry=active->ring_memory+(producer%128)*8;
+ void *entry=active->ring_memory+(producer%RTL_QM_EPP_ENTRIES)*RTL_QM_COMMAND_BYTES;
  put(((u32)active->memory_dma+offset)|0x54,entry);put(kind==1?1U<<14|80:0,entry+4);producer++;
 }
 static void received(struct sk_buff *s){unsigned skip=kind==0?14:0;u8 expected[64];unsigned id=get_unaligned_be32(s->data+42-skip);
@@ -119,6 +119,7 @@ if 'endpoint->receive(endpoint, napi, skb, wifi_forwarded)' not in source:
  common=common.replace('assert(n && n->dev==active->device);', '')
 case=r'''
 int main(void){
+ printf("EPP_slots=%u\n",(unsigned)RTL_QM_EPP_ENTRIES);
  for(unsigned mode=0;mode<3;mode++){
   kind=(mode+1)%3;producer=consumer=drops=delivered=injected=0;memset(seen,0,sizeof(seen));
   struct net_device owner={.running=true},input={.running=true};struct napi_struct napi={.dev=&owner};
@@ -148,14 +149,20 @@ int main(void){
   unsigned errors=owner.stats.rx_errors,header=full?16:8;
   enqueue(0);
   put(0,edge.ring_memory+4);
-  put(__builtin_bswap32(full?BIT(31):0),edge.memory+8192+RTL_QM_HEADROOM);
-  put(__builtin_bswap32((RTL_QM_DATA_BYTES-header+1+(full?8:0))<<15),edge.memory+8192+RTL_QM_HEADROOM+4);
+  put(__builtin_bswap32(full?BIT(31):0),edge.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM);
+  put(__builtin_bswap32((RTL_QM_DATA_BYTES-header+1+(full?8:0))<<15),edge.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM+4);
   assert(rtl_qm_rx_poll(&edge,&napi,64)==1 && owner.stats.rx_errors==errors+1);
   assert(edge.refill.returned==1 && delivered==0);
   free(edge.ni);free(edge.memory);
  }
 }
 '''
+if before:
+ common=common.replace('#define RX_DATA_OFFSET', '''#undef RTL_QM_RING_BYTES
+#define RTL_QM_RING_BYTES 1024
+#undef RTL_QM_HEADROOM
+#define RTL_QM_HEADROOM 32
+#define RX_DATA_OFFSET''')
 (out/'credit.c').write_text(common+source[a:b]+case)
 subprocess.run(['cc','-std=gnu11','-O2','-Wall','-Wextra','-Werror','-Wno-misleading-indentation','-Wno-unused-function','-fsanitize=address,undefined','-I',str(root/relative).rsplit('/',1)[0],'-I',str(root/'port/overlay/target/linux/rtl9617c/files-6.18/include/linux'),str(out/'credit.c'),'-o',str(out/'credit')],check=True)
 result=subprocess.run([str(out/'credit')],capture_output=True,text=True)
@@ -165,4 +172,5 @@ if before:
  print('Original poll reproduces one dropped frame while its first callback holds EPP credit.')
 else:
  if result.returncode:print(result.stderr,file=sys.stderr);raise SystemExit(result.returncode)
- (out/'result.json').write_text(json.dumps({'actual_poll_C':True,'EPP_slots':128,'initial_frames':64,'arrival_during_callback':65,'drops':0,'WiFi_LAN_PON_payloads_exact':True,'BID_return_follows_EPP_publication':True,'LAN_trace_cursor_preserved':True,'scope':'Actual NI poll and refill code; DMA and callback-time arrivals modeled. No throughput claim.'},indent=2)+'\n')
+ slots=int(result.stdout.splitlines()[0].removeprefix('EPP_slots='))
+ (out/'result.json').write_text(json.dumps({'actual_poll_C':True,'EPP_slots':slots,'initial_frames':64,'arrival_during_callback':65,'drops':0,'WiFi_LAN_PON_payloads_exact':True,'BID_return_follows_EPP_publication':True,'LAN_trace_cursor_preserved':True,'scope':'Actual NI poll and refill code; DMA and callback-time arrivals modeled. No throughput claim.'},indent=2)+'\n')

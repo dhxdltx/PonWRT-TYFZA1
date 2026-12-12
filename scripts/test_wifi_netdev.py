@@ -70,6 +70,7 @@ static void kfree_skb(struct sk_buff *s){frees++;free(s->head);free(s);}
 static void consume_skb(struct sk_buff *s){kfree_skb(s);}
 static bool rtl9617c_ni_wifi_enabled(void *dev){(void)dev;return enabled;}
 static bool skb_is_gso(struct sk_buff *s){return s->gso;}
+static inline bool ip_is_fragment(const struct iphdr *ip){return !!(ntohs(ip->frag_off)&0x3fff);}
 static unsigned int skb_mac_header_len(struct sk_buff *s){return s->data-(s->head+s->mac);}
 static struct ethhdr *eth_hdr(struct sk_buff *s){return (void *)(s->head+s->mac);}
 static bool is_multicast_ether_addr(unsigned char *a){return *a&1;}
@@ -166,6 +167,22 @@ int main(void){
  skb=new_skb(ppp,68,false);skb->dev=&dev;
  assert(wifi_ingress(&port,skb,&state)==NF_STOLEN);
  assert(frame_length==68 && !memcmp(frame_seen,ppp,68));
+ for(unsigned encapsulated=0;encapsulated<2;encapsulated++)for(unsigned vlan=0;vlan<2;vlan++){
+  const unsigned flags[]={0x2000,0x2001,1,0x4000};
+  for(unsigned part=0;part<4;part++){
+   unsigned char frame[68];unsigned size=encapsulated?68:60,offset=encapsulated?22:14;
+   memcpy(frame,encapsulated?ppp:frames[0],size);
+   frame[offset+9]=IPPROTO_UDP;frame[offset+6]=flags[part]>>8;frame[offset+7]=flags[part];
+   skb=new_skb(frame,size,false);skb->dev=&dev;skb->vlan=vlan?123:0;old=injected;
+   if(part==3){
+    assert(wifi_ingress(&port,skb,&state)==NF_STOLEN && injected==old+1);
+   }else{
+    assert(wifi_ingress(&port,skb,&state)==NF_ACCEPT && injected==old);
+    assert(skb->len==size-14 && !memcmp(skb->data,frame+14,skb->len));
+    kfree_skb(skb);
+   }
+  }
+ }
  memset(ppp+22,0,48);ppp[22]=0x60;ppp[28]=17;ppp[19]=50;ppp[21]=0x57;
  skb=new_skb(ppp,70,false);skb->dev=&dev;
  assert(wifi_ingress(&port,skb,&state)==NF_STOLEN);
@@ -173,7 +190,7 @@ int main(void){
  ppp[20]=0xc0;ppp[21]=0x21;
  skb=new_skb(ppp,70,false);skb->dev=&dev;
  assert(wifi_ingress(&port,skb,&state)==NF_ACCEPT);kfree_skb(skb);
- puts("Wi-Fi netdev: FE misses use original NAPI; Ethernet/VLAN/QinQ and PPPoE bytes preserved; LCP stays with Linux");
+ puts("Wi-Fi netdev: FE misses use original NAPI, Ethernet/VLAN/QinQ and PPPoE bytes preserved, fragments and LCP stay with Linux");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='wifi-netdev-', dir=root / 'artifacts') as directory:

@@ -12,7 +12,7 @@ platform = (drivers / 'rtl9617c-pon.c').read_text()
 assert re.search(r'\.shutdown\s*=\s*rtl9617c_pon_shutdown\b', platform)
 
 def function(source, name):
-    start = re.search(r'^(?:static )?(?:int|void) ' + name + r'\(', source, re.M).start()
+    start = re.search(r'^(?:static )?(?:int|void|bool) ' + name + r'\(', source, re.M).start()
     end = source.index('{', start) + 1
     depth = 1
     while depth:
@@ -27,12 +27,14 @@ fixture = r'''
 #include <errno.h>
 #include <stdio.h>
 #define BIT(n) (1U << (n))
+#define GENMASK(h,l) ((~0U>>(31-(h))) & (~0U<<(l)))
+static unsigned int readl(void *reg) {return *(unsigned int *)reg;}
 enum {RTL_PON_EPON_1G, RTL_PON_EPON_D10G, RTL_PON_EPON_BI10G, RTL_PON_GPON, RTL_PON_XGPON, RTL_PON_XGSPON};
 struct rtl9617c_pon {
  int lock, control_lock, mode, cleanup_error, cleanup_calls, carrier_updates;
  int epon_tx_action, epon_tx_error, pdc_error;
  bool fe_enabled, traffic_enabled, pdc_configured, puc_configured;
- void *mac; int *tx_disable;
+ void *mac,*control,*epon_control; int *tx_disable;
  void *dev, *top_irq, *optical_irq;
  int mpcp_irq, gpon_stops, xgpon_stops, mpcp_stops, work_stops, errors, removed;
  struct { void *netdev; } oam_endpoint;
@@ -78,15 +80,16 @@ static void rtl_pon_oam_remove(struct rtl9617c_pon *pon) { assert(pon->work_stop
 static void rtl_pon_omci_remove(struct rtl9617c_pon *pon) { assert(pon->work_stops); pon->removed++; }
 #define dev_err(...) (shutting_down->errors++)
 '''
-defines = '\n'.join(re.findall(r'^#define (?:RX_XG|TX_XG|RX_1G|TX_1G)\s+.*$', epon, re.M))
+defines = '\n'.join(re.findall(r'^#define (?:RX_XG|TX_XG|RX_1G|TX_1G|EPON_RESET_N)\s+.*$', epon, re.M))
 test = r'''
 int main(void)
 {
+ unsigned int control=0x30f,epon=0x200ef;
  for (int mode = RTL_PON_EPON_1G; mode <= RTL_PON_EPON_BI10G; mode++) {
   for (int fail = 0; fail < 2; fail++) {
    unsigned int registers[0x3000 / 4] = {}; int disabled = 0;
    struct rtl9617c_pon pon = {.control_lock=1, .mode=mode, .mac=registers,
-    .tx_disable=&disabled, .fe_enabled=true, .traffic_enabled=true,
+    .control=&control,.epon_control=&epon,.tx_disable=&disabled, .fe_enabled=true, .traffic_enabled=true,
     .cleanup_error=fail ? -ETIMEDOUT : 0};
    const unsigned int offsets[] = {RX_XG, TX_XG, RX_1G, TX_1G};
    const unsigned int masks[] = {BIT(7), BIT(3), BIT(0), BIT(0)};
@@ -97,6 +100,10 @@ int main(void)
    for (unsigned int i=0; i<4; i++) assert(registers[offsets[i]/4] == 0x80000000U);
    pon.puc_configured=pon.pdc_configured=true;pon.pdc_error=-ETIMEDOUT;
    assert(rtl_pon_epon_traffic_locked(&pon,true)==-EAGAIN && disabled && !pon.traffic_enabled);
+   pon.pdc_error=0;pon.mac=NULL;epon&=~BIT(1);
+   assert(rtl_pon_epon_traffic_locked(&pon,true)==-EAGAIN && disabled && !pon.traffic_enabled);
+   assert(rtl_pon_epon_traffic_locked(&pon,false)==pon.cleanup_error && disabled);
+   epon|=BIT(1);
   }
  }
  puts("PON stop: all EPON modes disable optical TX and RX/TX gates even when FE cleanup fails; original error retained");
@@ -104,7 +111,7 @@ int main(void)
   unsigned int registers[0x3000/4] = {}, top[2] = {0, ~0U}, optical[2] = {0, ~0U};
   int disabled = 0;
   struct rtl9617c_pon pon = {.mode=mode, .mac=registers, .tx_disable=&disabled,
-   .top_irq=top, .optical_irq=optical, .mpcp_irq=24, .fe_enabled=true,
+   .control=&control,.epon_control=&epon,.top_irq=top, .optical_irq=optical, .mpcp_irq=24, .fe_enabled=true,
    .traffic_enabled=true, .cleanup_error=-ETIMEDOUT};
   struct platform_device pdev = {&pon};
   shutting_down = &pon; irq_syncs = 0;
@@ -126,6 +133,7 @@ int main(void)
 with tempfile.TemporaryDirectory(prefix='pon-shutdown-', dir=root / 'artifacts') as directory:
     work = Path(directory)
     (work / 'test.c').write_text(fixture + defines + '\n' + function(epon, 'rtl_epon_tx_apply') +
+                               function(epon, 'rtl_pon_epon_ready') +
                                function(epon, 'rtl_pon_epon_traffic_locked') +
                                function(platform, 'rtl_pon_stop_locked') +
                                function(platform, 'rtl9617c_pon_shutdown') +

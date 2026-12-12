@@ -203,10 +203,10 @@ int rtl9617c_ni_fe_setup_tc(struct device *dev,struct net_device *netdev,
  return rtl_fe_setup_tc(priv->fe,netdev,type,data);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_fe_setup_tc);
-int rtl9617c_ni_fe_enable(struct device *dev)
+int rtl9617c_ni_fe_enable(struct device *dev,bool allow_defer)
 {
  struct rtl_xram *priv=netdev_priv(dev_get_drvdata(dev));
- return rtl_fe_enable(priv->fe);
+ return rtl_fe_enable(priv->fe,allow_defer);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_fe_enable);
 int rtl9617c_ni_fe_disable(struct device *dev)
@@ -547,6 +547,9 @@ static int rtl_engine_start(struct rtl_xram *priv)
 			if (priv->ports[port])
 				rtl_update(priv, 0xa5f8 + PORT_STRIDE * port,
 					   BIT(28) | GENMASK(21, 16) | BIT(31), BIT(28) | (16 << 16));
+		ret = rtl_fe_set_ni_ready(priv->fe, true);
+		if (ret)
+			netdev_err(dev, "FE setup after NI start failed: %d\n", ret);
 	}
 
 	rtl_update(priv, GLB_STATIC, PORT_TO_CPU, priv->dma_tx ? 0xf : priv->port);
@@ -617,8 +620,15 @@ static int rtl_engine_get(struct rtl_xram *priv)
 
 static void rtl_engine_put(struct rtl_xram *priv)
 {
-	if (!--priv->engine_users)
-		rtl_engine_stop(priv);
+	if (--priv->engine_users)
+		return;
+	if (priv->fe) {
+		int ret = rtl_fe_set_ni_ready(priv->fe, false);
+
+		if (ret)
+			netdev_err(priv->netdev, "FE withdrawal before NI stop failed: %d\n", ret);
+	}
+	rtl_engine_stop(priv);
 }
 
 static int rtl_open(struct net_device *dev)
@@ -823,22 +833,9 @@ EXPORT_SYMBOL_GPL(rtl9617c_ni_wifi_peer_route);
 int rtl9617c_ni_oam_configure(struct device *dev)
 {
 	struct rtl_xram *priv = netdev_priv(dev_get_drvdata(dev));
-	static const unsigned int index[] = {15, 0x8f, 0x4f, 0xcf};
-	u32 status;
-	unsigned int i;
-	int ret;
 
 	/* aal_port: NI7 ninth queue (LDPID15) enters the OAM physical port12. */
-	for (i = 0; i < ARRAY_SIZE(index); i++) {
-		writel(12, priv->ni + 0x1658);
-		writel(BIT(31) | BIT(30) | index[i], priv->ni + 0x1654);
-		ret = readl_poll_timeout(priv->ni + 0x1654, status, !(status & BIT(31)), 1, 100000);
-		if (ret)
-			return ret;
-	}
-	writel(0xff | (6 << 16), priv->ni + 0x2304 + 12 * 12);
-	rtl_update(priv, 0x2300, BIT(12), BIT(12));
-	return 0;
+	return rtl_fe_oam_configure(priv->fe);
 }
 EXPORT_SYMBOL_GPL(rtl9617c_ni_oam_configure);
 

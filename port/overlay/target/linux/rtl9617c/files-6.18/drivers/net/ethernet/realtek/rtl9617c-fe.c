@@ -101,11 +101,11 @@ static const unsigned int fe_registers[] = {
  0x3854,0x3858,0x385c,0x38a0,0x38b8,0x38bc,0x38c4,0x3924,0x3724,
  0x3400,0x3404,0x3414,0x3418,0x341c,0x3420,0x3424,0x3428,
  0x3700,0x3704,0x3708,0x370c,0x3710,0x3714,0x3718,0x371c,0x3720,0x3860,0x394c,0x3950,0x3954,0x3958,0x395c,
- 0x2300,0x23a0,0x23a4,0xa1e0,
+ 0x2300,0x2394,0x23a0,0xa1e0,
  0x3278,0x327c,0x3280,
  0x3500,0x3504,0x351c,
  0x3940,0x3944,0x3948,0x3c80,
- 0x3508,0x30cc,0x30a4,0x3218,
+ 0x3508,0x30cc,0x30a4,0x3218,0x3240,0x3244,
 };
 struct rtl_fe {
  struct device *device;
@@ -117,7 +117,7 @@ struct rtl_fe {
  struct rb_root cookies;
  void *memory;
  dma_addr_t dma;
- bool enabled, prepared;
+ bool enabled, prepared, ni_ready, requested;
  int error;
  u64 installs, deletes, misses;
  unsigned int saved[ARRAY_SIZE(fe_registers)], mask_saved[8];
@@ -228,6 +228,7 @@ static void fe_collect_ports(struct rtl_fe *fe)
 static int fe_prepare(struct rtl_fe *fe)
 {
  struct rtl_dq_io io=fe_io(fe);
+ const unsigned int l3_length_error_forward=2U;
  unsigned int mask[8],cls[7],lpb[3],i,side;
  int ret;
 
@@ -257,6 +258,8 @@ static int fe_prepare(struct rtl_fe *fe)
  fe->prepared=true;
  /* Original aal_l3fe_l4_chksum: EPP checksum status requires this engine. */
  fe_write(fe,0x3218,fe_read(fe,0x3218)|BIT(16));
+ fe_write(fe,0x3240,(fe_read(fe,0x3240)&~(3U<<14))|(l3_length_error_forward<<14));
+ fe_write(fe,0x3244,(fe_read(fe,0x3244)&~(3U<<2))|(l3_length_error_forward<<2));
  /* Keep GEM rewriting disabled until its classifier/default chain is ready. */
  fe_write(fe,0x351c,fe_read(fe,0x351c)&~BIT(10));
  /* The inherited IPPB maps source18 to port4. Preserve the Wi-Fi descriptor's
@@ -1421,12 +1424,17 @@ unlock:
 static int fe_disable_locked(struct rtl_fe *fe)
 {
  struct rtl_fe_flow *flow,*next;
+ bool active=fe->enabled;
  unsigned int i;
  int ret=0;
 
- fe->enabled=false;
+ WRITE_ONCE(fe->enabled,false);
  if(fe->prepared) {
   for(i=0;i<FE_LAN_PORTS;i++)fe_write(fe,FE_LAN_RX_CTRL(i),fe->lan_saved[i]);
+  if(active) {
+   synchronize_net();
+   fe_bridge_invalidate_pending(fe->bridge);
+  }
   usleep_range(1000,2000);
   list_for_each_entry_safe(flow,next,&fe->flows,list) {
    ret=fe_delete(fe,flow);
@@ -1437,26 +1445,44 @@ static int fe_disable_locked(struct rtl_fe *fe)
  fe_collect_ports(fe);
  return ret;
 }
-int rtl_fe_enable(struct rtl_fe *fe)
+static int fe_enable_locked(struct rtl_fe *fe)
 {
  unsigned int i;
  int ret;
 
- if(!fe)return -EOPNOTSUPP;
- mutex_lock(&fe->lock);
- if(fe->enabled){ret=0;goto unlock;}
+ if(fe->enabled)return 0;
  /* An unfinished rollback still owns the original register snapshot. */
  if(fe->prepared) {
   ret=fe_disable_locked(fe);
-  if(ret)goto unlock;
+  if(ret)return ret;
  }
  ret=fe_prepare(fe);
- if(ret){fe_restore(fe);goto unlock;}
+ if(ret){fe_restore(fe);return ret;}
  /* The DMA tables, miss actions and port maps exist before admitting LAN. */
  for(i=0;i<FE_LAN_PORTS;i++)
   fe_write(fe,FE_LAN_RX_CTRL(i),(fe_read(fe,FE_LAN_RX_CTRL(i))&~(63U<<16))|(25U<<16));
- fe->enabled=true;
-unlock:
+ WRITE_ONCE(fe->enabled,true);
+ return 0;
+}
+int rtl_fe_set_ni_ready(struct rtl_fe *fe,bool ready)
+{
+ int ret;
+
+ mutex_lock(&fe->lock);
+ fe->ni_ready=ready;
+ ret=ready && fe->requested?fe_enable_locked(fe):fe_disable_locked(fe);
+ fe->error=ret;
+ mutex_unlock(&fe->lock);
+ return ret;
+}
+int rtl_fe_enable(struct rtl_fe *fe,bool allow_defer)
+{
+ int ret;
+
+ if(!fe)return -EOPNOTSUPP;
+ mutex_lock(&fe->lock);
+ ret=fe->ni_ready?fe_enable_locked(fe):(allow_defer?0:-EAGAIN);
+ if(!ret)fe->requested=true;
  fe->error=ret;
  mutex_unlock(&fe->lock);
  return ret;
@@ -1467,8 +1493,33 @@ int rtl_fe_disable(struct rtl_fe *fe)
 
  if(!fe)return 0;
  mutex_lock(&fe->lock);
+ fe->requested=false;
  ret=fe_disable_locked(fe);
  fe->error=ret;
+ mutex_unlock(&fe->lock);
+ return ret;
+}
+int rtl_fe_oam_configure(struct rtl_fe *fe)
+{
+ unsigned int index;
+ int ret;
+
+ if(!fe)return -EOPNOTSUPP;
+ mutex_lock(&fe->lock);
+ for(index=15;index<256;index+=64) {
+  fe_write(fe,0x1658,12);
+  ret=fe_access(fe,0x1654,BIT(31)|BIT(30)|index);
+  if(ret)goto unlock;
+ }
+ fe_write(fe,0x2394,0xff|(6<<16));
+ fe_write(fe,0x2300,fe_read(fe,0x2300)|BIT(12));
+ if(fe->prepared) {
+  for(index=0;index<ARRAY_SIZE(fe_registers);index++) {
+   if(fe_registers[index]==0x2300)fe->saved[index]|=BIT(12);
+   if(fe_registers[index]==0x2394)fe->saved[index]=0xff|(6<<16);
+  }
+ }
+unlock:
  mutex_unlock(&fe->lock);
  return ret;
 }
@@ -1479,6 +1530,7 @@ void rtl_fe_free(struct rtl_fe *fe)
 
  if(!fe)return;
  fe_bridge_stop(fe->bridge);
+ fe->bridge=NULL;
  debugfs_remove_recursive(fe->debug);
  rtl_fe_disable(fe);
  cancel_delayed_work_sync(&fe->cleanup_work);
@@ -1502,9 +1554,9 @@ ssize_t rtl_fe_state(struct rtl_fe *fe,char *buffer)
   counted+=flow->counted;
   bridged+=flow->bridge;learned+=flow->learned;
  }
- length=sysfs_emit(buffer,"available=1 enabled=%u prepared=%u error=%d flows=%u hash_entries=%u counter_slots=%u counted_flows=%u activity_flows=%u installs=%llu deletes=%llu rejected=%llu bridge_rules=%u learned_bridge_rules=%u\n",
+ length=sysfs_emit(buffer,"available=1 enabled=%u prepared=%u error=%d flows=%u hash_entries=%u counter_slots=%u counted_flows=%u activity_flows=%u installs=%llu deletes=%llu rejected=%llu bridge_rules=%u learned_bridge_rules=%u requested=%u ni_ready=%u\n",
   fe->enabled,fe->prepared,fe->error,flows,RTL_FE_HASH_ENTRIES,
-  FE_COUNTERS,counted,flows-counted,fe->installs,fe->deletes,fe->misses,bridged,learned);
+  FE_COUNTERS,counted,flows-counted,fe->installs,fe->deletes,fe->misses,bridged,learned,fe->requested,fe->ni_ready);
  mutex_unlock(&fe->lock);
  return length;
 }

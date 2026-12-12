@@ -202,6 +202,7 @@ const char *rtl_pon_mode_name(enum rtl_pon_mode mode);
 ssize_t rtl_pon_serdes_state(struct rtl9617c_pon *pon, char *buf);
 ssize_t rtl_pon_serdes_registers(struct rtl9617c_pon *pon, char *buf);
 int rtl_pon_epon_prepare(struct rtl9617c_pon *pon);
+bool rtl_pon_epon_ready(struct rtl9617c_pon *pon);
 ssize_t rtl_pon_epon_state(struct rtl9617c_pon *pon, char *buf);
 ssize_t rtl_pon_itu_state(struct rtl9617c_pon *pon, char *buf);
 ssize_t rtl_pon_gpon_identity(struct rtl9617c_pon *pon, const char *buf, size_t count);

@@ -33,7 +33,10 @@ static int failure,disables,enables;
 static void mutex_lock(int *lock){assert(!*lock);*lock=1;}
 static void mutex_unlock(int *lock){assert(*lock);*lock=0;}
 #define lockdep_assert_held(lock) assert(*(lock))
-static int rtl9617c_ni_fe_enable(void *dev){(void)dev;enables++;return failure;}
+static bool ni_ready;
+static int rtl9617c_ni_fe_enable(void *dev,bool allow_defer){
+ (void)dev;enables++;return !ni_ready && !allow_defer?-EAGAIN:failure;
+}
 static int rtl9617c_ni_fe_disable(void *dev){(void)dev;disables++;return failure;}
 static int rtl_pdc_access(struct rtl9617c_pon *p,unsigned int entry,bool write){(void)p;(void)entry;(void)write;return -EIO;}
 static void writel(u32 v,void *p){(void)v;(void)p;}
@@ -51,7 +54,7 @@ int main(void){
  failure=-EIO;assert(fe_store(&dev,NULL,"lan-1\n",6)==-EIO);failure=0;
  for(int mode=RTL_PON_EPON_1G;mode<RTL_PON_MODE_COUNT;mode++){
   struct rtl9617c_pon pon={.mode=mode,.control_lock=1,.fe_enabled=true};
-  pon.fe_enabled=false;failure=0;enables=0;
+  pon.fe_enabled=false;failure=0;enables=0;ni_ready=false;
   assert(!rtl_pon_fe_configure_locked(&pon,true) && enables==1 && !pon.fe_enabled && !pon.pdc_configured);
   pon.fe_enabled=true;
   failure=-ETIMEDOUT;disables=0;
@@ -63,6 +66,9 @@ int main(void){
   unsigned char mac[0xc000]={};pon.mac=mac;
   memset(pon.pdc_source,32,sizeof(pon.pdc_source));
   pon.pdc_configured=pon.puc_configured=pon.traffic_enabled=true;
+  assert(rtl_pon_fe_configure_locked(&pon,true)==-EAGAIN);
+  assert(!pon.fe_enabled && !pon.pdc_to_fe && !pon.lock);
+  ni_ready=true;
   assert(rtl_pon_fe_configure_locked(&pon,true)==-EIO);
   assert(pon.fe_enabled && !pon.lock);
   pon.pdc_configured=false;

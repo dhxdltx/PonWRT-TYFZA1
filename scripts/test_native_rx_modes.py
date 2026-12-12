@@ -74,6 +74,11 @@ static uint64_t ktime_get_ns(void){return 100;}
 #define lower_32_bits(x) ((u32)(x))
 #define NAPI_POLL_WEIGHT 64
 #define L1_CACHE_BYTES 64
+#define round_down(value,size) ((value)&~((size)-1))
+#define round_up(value,size) round_down((value)+(size)-1,size)
+#define ALIGN(value,size) round_up(value,size)
+#define RX_DATA_OFFSET (RTL_QM_RING_BYTES*RTL_QM_VOQS)
+#define RX_DATA_DMA (0x10000000U+RX_DATA_OFFSET)
 #define prefetch(p) ((void)(p))
 #define ETH_HLEN 14
 #define ETH_P_IP 0x800
@@ -94,18 +99,31 @@ struct rtl9617c_ni_endpoint {
 struct rtl9617c_ni_wifi_endpoint {struct net_device *netdev;void (*receive)(struct rtl9617c_ni_wifi_endpoint *,struct napi_struct *,struct sk_buff *,bool);};
 #define DMA_FROM_DEVICE 2
 struct device;
-static unsigned int synced_cpu[512],synced_device[512];
+static unsigned int synced_cpu[RTL_QM_BUFFERS],synced_device[RTL_QM_BUFFERS];
 static void dma_sync_single_for_cpu(struct device *dev,dma_addr_t address,unsigned int bytes,int direction) {
-    (void)dev;assert(bytes==2048 && direction==DMA_FROM_DEVICE);
-    unsigned int index=(address-0x10002000U)/2048;
-    assert(index<512 && !synced_cpu[index]);synced_cpu[index]=1;synced_device[index]=0;
+    (void)dev;assert(direction==DMA_FROM_DEVICE);
+    if(address<RX_DATA_OFFSET) {
+        assert(bytes && !(address%64) && !(bytes%64) && address+bytes<=RX_DATA_OFFSET);
+        return;
+    }
+    assert(bytes==RTL_QM_BUFFER_BYTES);
+    unsigned int index=(address-RX_DATA_DMA)/RTL_QM_BUFFER_BYTES;
+    assert(index<RTL_QM_BUFFERS && !synced_cpu[index]);synced_cpu[index]=bytes;synced_device[index]=0;
+}
+static void dma_sync_single_range_for_cpu(struct device *dev,dma_addr_t base,unsigned int offset,unsigned int bytes,int direction) {
+    assert(base==0x10000000U && offset>=RX_DATA_OFFSET && direction==DMA_FROM_DEVICE);
+    unsigned int index=(offset-RX_DATA_OFFSET)/RTL_QM_BUFFER_BYTES;
+    assert(index<RTL_QM_BUFFERS && bytes && !(bytes%L1_CACHE_BYTES));
+    assert(offset%RTL_QM_BUFFER_BYTES==RTL_QM_HEADROOM+synced_cpu[index]);
+    synced_cpu[index]+=bytes;
+    assert(synced_cpu[index]<=RTL_QM_DATA_BYTES);
 }
 static void dma_sync_single_for_device(struct device *dev,dma_addr_t address,unsigned int bytes,int direction) {
-    (void)dev;assert(bytes==2048 && direction==DMA_FROM_DEVICE);
-    unsigned int index=(address-0x10002000U)/2048;
-    assert(index<512 && synced_cpu[index]);synced_cpu[index]=0;synced_device[index]=1;
+    (void)dev;assert(bytes==RTL_QM_BUFFER_BYTES && direction==DMA_FROM_DEVICE);
+    unsigned int index=(address-RX_DATA_DMA)/RTL_QM_BUFFER_BYTES;
+    assert(index<RTL_QM_BUFFERS && synced_cpu[index]);synced_cpu[index]=0;synced_device[index]=1;
 }
-static unsigned int delivered, returned, owned[512], expected_source;
+static unsigned int delivered, returned, owned[RTL_QM_BUFFERS], expected_source;
 static unsigned int epp_publications;
 static bool arrival_on_snapshot;
 static unsigned char *registers;
@@ -121,13 +139,13 @@ static u32 readl(const void *address) {
 static void writel(u32 value,void *address) {
     unsigned int offset=(unsigned char *)address-registers;
     if (offset==0x636c) {
-        unsigned int buffer=((value & 0xffffff80U)-0x10002000U)/2048;
-        assert(buffer<512 && !owned[buffer]);
+        unsigned int buffer=((value & 0xffffff80U)-RX_DATA_DMA)/RTL_QM_BUFFER_BYTES;
+        assert(buffer<RTL_QM_BUFFERS && !owned[buffer]);
         /* Both explicit sync and documented read-only FROM_DEVICE reuse work.
          * The separate mprotect regression forbids writes to RX storage. */
         assert(synced_device[buffer] || synced_cpu[buffer]);
         synced_cpu[buffer]=0;
-        assert((value & 15)==4+buffer/256);
+        assert((value & 15)==4+buffer/RTL_QM_BUFFERS_PER_EQ);
         owned[buffer]=1; returned++;
     }
     if (offset==0x66b0) value &= ~BIT(31);
@@ -150,8 +168,13 @@ static struct sk_buff *napi_alloc_skb(struct napi_struct *napi,unsigned int size
 }
 static void *skb_put(struct sk_buff *skb,unsigned int length) {(void)length; return skb->data;}
 static void dev_kfree_skb_any(struct sk_buff *skb) {free(skb->data);free(skb);}
+static const u8 *expected_udp;
+static unsigned int udp_bytes,udp_checksum;
+static void verify_udp(struct sk_buff *skb) {
+    if(expected_udp)assert(skb->ip_summed==udp_checksum && !memcmp(skb->data,expected_udp,udp_bytes));
+}
 static void napi_gro_receive(struct napi_struct *napi,struct sk_buff *skb) {
-    (void)napi;delivered++;dev_kfree_skb_any(skb);
+    (void)napi;verify_udp(skb);delivered++;dev_kfree_skb_any(skb);
 }
 static unsigned int eth_type_trans(struct sk_buff *skb,struct net_device *dev) {(void)skb;(void)dev;return 0;}
 static int netif_running(struct net_device *dev) {return !dev->down;}
@@ -163,12 +186,38 @@ static int scnprintf(char *buf,size_t size,const char *fmt,...) {
 rx_test = r'''
 static void pon_receive(struct rtl9617c_ni_endpoint *endpoint,struct napi_struct *napi,struct sk_buff *skb,unsigned int source) {
     (void)endpoint;(void)napi;
-    assert(source==expected_source);delivered++;dev_kfree_skb_any(skb);
+    assert(source==expected_source);verify_udp(skb);delivered++;dev_kfree_skb_any(skb);
 }
 static void store(void *p,u32 value) {memcpy(p,&value,4);}
+static void check_udp(unsigned int source) {
+    struct net_device dev={};struct napi_struct napi={&dev};struct rtl_qm_rx rx={};
+    struct rtl9617c_ni_endpoint pon={pon_receive};
+    registers=calloc(1,0x10000);rx.ni=registers;rx.pon=&pon;rx.lan[0]=&dev;expected_source=source;
+    rx.memory=calloc(1,RTL_QM_MEMORY_BYTES);rx.ring_memory=rx.memory;rx.memory_dma=0x10000000;
+    store(registers+0x6338,1);store(registers+0x6368,BIT(31));store(registers+0x3218,BIT(16));
+    delivered=returned=0;
+    for(unsigned int part=0;part<3;part++) {
+        unsigned int offset=part*RTL_QM_BUFFER_BYTES;
+        unsigned int total=part==2?48:1500,fragment=part==2?185:part==1?0x2000:0;
+        unsigned int length=part==1?1508:total-20;
+        u8 *header=rx.memory+RX_DATA_OFFSET+offset+RTL_QM_HEADROOM,*frame=header+8;
+        owned[part]=synced_cpu[part]=synced_device[part]=0;
+        udp_bytes=total+ETH_HLEN;udp_checksum=part?0:CHECKSUM_UNNECESSARY;
+        store(header+4,__builtin_bswap32((udp_bytes<<15)|(source<<9)));
+        frame[12]=8;frame[14]=0x45;frame[16]=total>>8;frame[17]=total;
+        frame[20]=fragment>>8;frame[21]=fragment;frame[23]=IPPROTO_UDP;
+        frame[38]=length>>8;frame[39]=length;frame[40]=1;
+        memset(frame+42,0xa5,udp_bytes-42);expected_udp=frame;
+        store(rx.memory+part*RTL_QM_COMMAND_BYTES,(RX_DATA_DMA+offset)|0x54);
+        store(registers+0x7000,(part+1)*RTL_QM_COMMAND_BYTES);
+        assert(rtl_qm_rx_poll(&rx,&napi,64)==1 && delivered==part+1 && returned==delivered);
+        assert(!dev.stats.rx_errors && !dev.stats.rx_dropped);
+    }
+    expected_udp=NULL;free(rx.memory);free(registers);
+}
 static void check(unsigned int packets,int budget,bool blocked,int flow) {
     struct net_device dev={}; struct napi_struct napi={&dev}; struct rtl_qm_rx rx={};
-    unsigned int count=0;
+    unsigned int count=0,publications=0;
     struct rtl9617c_ni_endpoint endpoint={pon_receive};
 #if HAS_LAN_PORTS
     rx.lan[0]=&dev;
@@ -182,12 +231,15 @@ static void check(unsigned int packets,int budget,bool blocked,int flow) {
     store(registers+0x6368,blocked?0:BIT(31));
     /* Published pointer intervals, with unique EQ4/EQ5 buffers. */
     for (int cos=7;cos>=0 && count<packets;cos--) {
-        unsigned int n=packets-count; if(n>127)n=127;
+        unsigned int n=packets-count; if(n>RTL_QM_EPP_GATE)n=RTL_QM_EPP_GATE;
+        unsigned int polled=count<(unsigned int)budget?budget-count:0;
+        if(polled>n)polled=n;
+        publications+=(polled+RETIRE_BATCH-1)/RETIRE_BATCH;
         store(registers+0x7000+cos*4,(n*8)%RTL_QM_RING_BYTES);
         for (unsigned int j=0;j<n;j++,count++) {
-            unsigned int offset=8192+count*2048;
-            unsigned int command=(rx.memory_dma+offset)|BIT(4)|BIT(6)|(4+count/256);
-            store(rx.memory+cos*1024+j*8,command);
+            unsigned int offset=RX_DATA_OFFSET+count*RTL_QM_BUFFER_BYTES;
+            unsigned int command=(rx.memory_dma+offset)|BIT(4)|BIT(6)|(4+count/RTL_QM_BUFFERS_PER_EQ);
+            store(rx.memory+cos*RTL_QM_RING_BYTES+j*RTL_QM_COMMAND_BYTES,command);
             store(rx.memory+offset+RTL_QM_HEADROOM,flow>=0?__builtin_bswap32((unsigned int)flow<<18):0);
             store(rx.memory+offset+RTL_QM_HEADROOM+4,__builtin_bswap32((60U<<15)|(flow>=0?7<<9:0)));
         }
@@ -197,7 +249,7 @@ static void check(unsigned int packets,int budget,bool blocked,int flow) {
     int consumed=rtl_qm_rx_poll(&rx,&napi,budget);
     assert(consumed==(packets==1?0:(int)(packets<(unsigned int)budget?packets:(unsigned int)budget)));
     assert(delivered==(unsigned int)consumed && dev.stats.rx_errors==0);
-    assert(epp_publications == (HAS_RETIRE ? (unsigned int)consumed : ((unsigned int)consumed + 127) / 128));
+    assert(epp_publications == (packets==1?0:publications));
 #if HAS_REFILL
     assert(rx.refill.pending+returned==(unsigned int)consumed);
     if (blocked) {assert(!returned);assert(rx.refill.pending==(unsigned int)consumed);}
@@ -225,7 +277,7 @@ static void check_wifi(unsigned int epp_id,unsigned int source,unsigned int meta
     memset(owned,0,sizeof(owned));delivered=returned=0;
     store(registers+0x6338,1);store(registers+0x6368,BIT(31));
     store(registers+0x7000,8);
-    unsigned int offset=8192;
+    unsigned int offset=RX_DATA_OFFSET;
     store(rx.memory,(rx.memory_dma+offset)|BIT(4)|BIT(6)|4);
     store(rx.memory+4,(epp_id<<14)|76);
     store(rx.memory+offset+RTL_QM_HEADROOM,__builtin_bswap32(BIT(31)));
@@ -238,6 +290,12 @@ static void check_wifi(unsigned int epp_id,unsigned int source,unsigned int meta
     assert(rtl_qm_rx_poll(&rx,&napi,64)==1);
     assert(delivered==expected && returned==1 && !rx.refill.pending);
     if(!expected)assert(dev.stats.rx_errors+dev.stats.rx_dropped==1);
+#ifdef HAS_DROP_CAUSES
+    unsigned int vif=epp_id?epp_id:source==18 && ((metadata>>8)&15)!=15?metadata&255:0;
+    assert(!rx.rx_drop_alloc && rx.rx_drop_wifi==(!expected && vif && !dev.stats.rx_errors));
+    assert(rx.rx_drop_source==(!vif && source>=5) && rx.rx_drop_lan==(!vif && source<5));
+    assert(rx.rx_drop_wifi+rx.rx_drop_source+rx.rx_drop_lan==dev.stats.rx_dropped);
+#endif
     free(rx.memory);free(registers);
 }
 static unsigned int checksum_expected;
@@ -255,8 +313,8 @@ static void check_checksum_delivery(bool enabled,bool bad,bool ppp,bool hit) {
     memset(owned,0,sizeof(owned));delivered=returned=0;
     store(registers+0x6338,1);store(registers+0x6368,BIT(31));store(registers+0x7000,8);
     store(registers+0x3218,enabled?BIT(16):0);
-    store(rx.memory,0x10002054|(bad?BIT(5):0));store(rx.memory+4,(2<<14)|76);
-    unsigned char *frame=rx.memory+8192+RTL_QM_HEADROOM+16;
+    store(rx.memory,RX_DATA_DMA|0x54|(bad?BIT(5):0));store(rx.memory+4,(2<<14)|76);
+    unsigned char *frame=rx.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM+16;
     frame[12]=8;frame[14]=0x45;frame[17]=46;frame[23]=6;frame[46]=0x50;
     if(ppp){
         memmove(frame+22,frame+14,46);
@@ -267,9 +325,9 @@ static void check_checksum_delivery(bool enabled,bool bad,bool ppp,bool hit) {
     }
     if(!hit){
         store(rx.memory+4,0);
-        store(rx.memory+8192+RTL_QM_HEADROOM,__builtin_bswap32(BIT(31)));
-        store(rx.memory+8192+RTL_QM_HEADROOM+4,__builtin_bswap32(((ppp?76U:68U)<<15)|(18<<9)));
-        store(rx.memory+8192+RTL_QM_HEADROOM+12,__builtin_bswap32((3<<8)|2));
+        store(rx.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM,__builtin_bswap32(BIT(31)));
+        store(rx.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM+4,__builtin_bswap32(((ppp?76U:68U)<<15)|(18<<9)));
+        store(rx.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM+12,__builtin_bswap32((3<<8)|2));
     }
     expected_wifi_forwarded=hit;
     checksum_expected=enabled&&!bad&&(!ppp||hit)?CHECKSUM_UNNECESSARY:0;
@@ -306,16 +364,20 @@ int main(void) {
     for(unsigned p=0;p<2;p++)for(unsigned hit=0;hit<2;hit++){
         check_checksum_delivery(true,false,p,hit);check_checksum_delivery(true,true,p,hit);check_checksum_delivery(false,false,p,hit);
     }
+    check_udp(0);check_udp(7);
     check(1,64,false,-1);
     check(65,65,false,-1);check(65,256,true,-1);
     check(129,256,false,-1);check(256,256,true,-1);
     check(512,512,true,-1);check(512,1024,false,-1);check(129,64,true,-1);
+    check(RTL_QM_BUFFERS,RTL_QM_BUFFERS,true,-1);
     check(65,65,false,13);check(65,256,true,31);
     check_wifi(2,18,0xf02,true,false,true);
     check_wifi(2,7,0xf02,true,false,true);
     check_wifi(0,18,0x302,true,false,true);
     check_wifi(0,18,0x202,true,false,true);
     check_wifi(0,18,0xf02,true,false,false);
+    check_wifi(0,7,0,true,false,false);
+    check_wifi(0,3,0,true,false,false);
     check_wifi(0,18,0x33d,true,false,false);
     check_wifi(2,18,0xf02,false,false,false);
     check_wifi(2,18,0xf02,true,true,false);
@@ -396,7 +458,9 @@ static void mutex_unlock(struct mutex *lock) {assert(lock->held);lock->held=fals
 typedef uint32_t u32;
 static void assert_epon(void) {assert(current->lock.held && rtl_pon_mode_is_epon(current->mode));}
 static u32 readl(const void *address) {assert_epon();u32 value;memcpy(&value,address,4);return value;}
+static bool stuck_reset;
 static void writel(u32 value,void *address) {assert_epon();
+    if(address==current->epon_control && stuck_reset)value&=~BIT(1);
     if(address==current->mac+0x14dc || address==current->mac+0x161c)value&=~BIT(31);
     memcpy(address,&value,4);io_writes++;}
 static void rtl_pon_update(void *reg,u32 mask,u32 value) {writel((readl(reg)&~mask)|(value&mask),reg);}
@@ -419,6 +483,11 @@ int main(void) {
     pon.oam_endpoint.netdev=&netdev;current=&pon;
     assert(pthread_mutex_init(&pon.lock.native,NULL)==0);
     assert(pthread_mutex_init(&pon.control_lock.native,NULL)==0);mac[0x600/4]=1;
+#ifdef EPON_RESET_N
+    stuck_reset=true;pon.mac=NULL;
+    assert(rtl_pon_epon_prepare(&pon)==-EIO && !pon.mac_prepared);
+    stuck_reset=false;pon.mac=mac;
+#endif
     for(unsigned int mode=0;mode<3;mode++) {
         pon.mode=mode;io_writes=0;
         assert(rtl_pon_epon_prepare(&pon)==0 && pon.mac_prepared && io_writes);
@@ -455,7 +524,7 @@ with tempfile.TemporaryDirectory(prefix='native-rx-tests-', dir=root / 'artifact
             names = ('rtl_epon_csr_reset', 'rtl_epon_fec_configure', 'rtl_pon_epon_prepare', 'rtl_pon_epon_traffic')
             if 'int rtl_pon_epon_prepare_locked' in epon:
                 functions = ''.join(function(epon, name + '_locked' if name.startswith('rtl_pon_') else name) for name in names)
-                helpers = ('rtl_crypto_read', 'rtl_crypto_write', 'rtl_crypto_indirect', 'rtl_pon_epon_crypto_forget', 'rtl_epon_tx_apply')
+                helpers = ('rtl_crypto_read', 'rtl_crypto_write', 'rtl_crypto_indirect', 'rtl_pon_epon_crypto_forget', 'rtl_epon_tx_apply', 'rtl_pon_epon_ready')
                 functions = ''.join(function(epon, name) for name in helpers if name + '(' in epon) + functions
                 functions += function(controller, 'rtl_pon_epon_prepare') + function(controller, 'rtl_pon_epon_traffic')
             else:
@@ -464,16 +533,21 @@ with tempfile.TemporaryDirectory(prefix='native-rx-tests-', dir=root / 'artifact
         else:
             functions = function(qm, 'rtl_qm_try_push' if 'static int rtl_qm_try_push' in qm else 'rtl_qm_push')
             if case == 'qm':
+                batch = 'static void rtl_qm_rx_retire_flush' in qm
+                if batch:
+                    functions += function(qm, 'rtl_qm_rx_retire_flush')
                 if 'static void rtl_qm_rx_retire' in qm:
                     functions += function(qm, 'rtl_qm_rx_retire')
-                source = common + constants + '\n' + rx_structure + '\n' + functions + function(qm, 'rtl_qm_rx_poll')
-                source += '\n#define HAS_RETIRE ' + str(int('static void rtl_qm_rx_retire' in qm)) + '\n'
+                source = constants + '\n' + common + rx_structure + '\n' + functions + function(qm, 'rtl_qm_rx_poll')
+                source += '\n#define RETIRE_BATCH ' + ('16' if batch else '1' if 'static void rtl_qm_rx_retire' in qm else 'RTL_QM_EPP_ENTRIES') + '\n'
                 source += '\n#define HAS_REFILL ' + str(int('struct rtl_qm_refill refill;' in qh)) + '\n'
+                if 'rx_drop_alloc' in qh:
+                    source += '#define HAS_DROP_CAUSES\n'
                 source += '#define HAS_LAN_PORTS ' + str(int('lan[' in qh)) + '\n' + rx_test
             else:
                 visibility = function(xram, 'rtl_native_visible') if 'static umode_t rtl_native_visible' in xram else 'static umode_t rtl_native_visible(struct kobject *kobj,struct attribute *attr,int index) {(void)kobj;(void)index;return attr->mode;}\n'
                 model, main = diagnostics_model.split('int main(void)', 1)
-                source = common + constants + '\n' + rx_structure + '\n' + function(qm, 'rtl_qm_indirect') + function(qm, 'rtl_qm_rx_pool') + model + visibility + function(xram, 'qm_pool_show') + 'int main(void)' + main
+                source = constants + '\n' + common + rx_structure + '\n' + function(qm, 'rtl_qm_indirect') + function(qm, 'rtl_qm_rx_pool') + model + visibility + function(xram, 'qm_pool_show') + 'int main(void)' + main
         if 'endpoint->receive(endpoint, napi, skb, wifi_forwarded)' not in qm:
             source = source.replace('struct napi_struct *,struct sk_buff *,bool', 'struct sk_buff *,bool')
             source = source.replace('struct napi_struct *napi,struct sk_buff *skb,bool forwarded', 'struct sk_buff *skb,bool forwarded')

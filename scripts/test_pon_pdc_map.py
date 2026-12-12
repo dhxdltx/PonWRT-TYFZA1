@@ -39,7 +39,7 @@ struct rtl9617c_pon {void *mac,*dev,*ni_dev;struct mutex lock,control_lock;bool 
 static u32 registers[0xc000/4],maps[256][2];static unsigned int accesses,fail_access;
 static int ni_disable_error;
 static void rtl_pon_oam_carrier(struct rtl9617c_pon *p) {assert(p->lock.held);}
-static int rtl9617c_ni_fe_enable(void *dev) {(void)dev;return 0;}
+static int rtl9617c_ni_fe_enable(void *dev,bool allow_defer) {(void)dev;assert(!allow_defer);return 0;}
 static int rtl9617c_ni_fe_disable(void *dev) {(void)dev;return ni_disable_error;}
 static void mutex_lock(struct mutex *lock) {assert(!lock->held);lock->held=true;}
 static void mutex_unlock(struct mutex *lock) {assert(lock->held);lock->held=false;}

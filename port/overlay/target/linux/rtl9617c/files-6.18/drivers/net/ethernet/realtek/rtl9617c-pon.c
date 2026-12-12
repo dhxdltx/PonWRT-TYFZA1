@@ -130,12 +130,15 @@ int rtl_pon_puc_configure(struct rtl9617c_pon *pon)
 static ssize_t state_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct rtl9617c_pon *pon = dev_get_drvdata(dev);
-	u32 control = readl(pon->control);
-	u32 status = 0, registered = 0;
+	u32 control, status, registered;
 
+	guard(mutex)(&pon->lock);
+	control = readl(pon->control);
 	if (!(control & PON_EPON_MODE))
 		return sysfs_emit(buf, "family=gpon control=%08x serdes_reset_n=%u register_reset_n=%u\n",
 			control, !!(control & BIT(1)), !!(control & BIT(2)));
+	if (!rtl_pon_epon_ready(pon))
+		return sysfs_emit(buf, "family=epon control=%08x state=reset\n", control);
 	status = readl(pon->mac + EPON_STATUS);
 	registered = readl(pon->mac + MPCP_REGISTERED);
 	return sysfs_emit(buf,
@@ -365,6 +368,8 @@ static ssize_t fec_show(struct device *dev, struct device_attribute *attr, char 
 	mutex_lock(&pon->lock);
 	if (!rtl_pon_mode_is_epon(pon->mode))
 		size = -EOPNOTSUPP;
+	else if (!pon->mac_prepared || !rtl_pon_epon_ready(pon))
+		size = -EAGAIN;
 	else
 		size = sysfs_emit(buf, "supported=1 upstream=%u encoder=%08x btc=%08x report=%08x\n",
 			pon->mode == RTL_PON_EPON_BI10G ? !(readl(pon->mac + 0x24) & BIT(0)) :
@@ -565,7 +570,7 @@ static ssize_t pdc_show(struct device *dev, struct device_attribute *attr, char 
 	struct rtl9617c_pon *pon = dev_get_drvdata(dev);
 	ssize_t size;
 	mutex_lock(&pon->lock);
-	size = rtl_pon_pdc_state(pon, buf);
+	size = (readl(pon->control) & BIT(9)) ? rtl_pon_pdc_state(pon, buf) : -EAGAIN;
 	mutex_unlock(&pon->lock);
 	return size;
 }
@@ -590,7 +595,7 @@ static ssize_t puc_show(struct device *dev, struct device_attribute *attr, char 
 	struct rtl9617c_pon *pon = dev_get_drvdata(dev);
 	ssize_t size;
 	mutex_lock(&pon->lock);
-	size = rtl_pon_puc_state(pon, buf);
+	size = (readl(pon->control) & BIT(8)) ? rtl_pon_puc_state(pon, buf) : -EAGAIN;
 	mutex_unlock(&pon->lock);
 	return size;
 }
@@ -668,7 +673,7 @@ static ssize_t fe_store(struct device *device,struct device_attribute *attribute
  mutex_lock(&pon->control_lock);
  /* Ethernet WAN uses the same NI engine, without owning any optical maps. */
  if(lan_only && (enable || !pon->fe_enabled))
-  ret=enable?rtl9617c_ni_fe_enable(pon->ni_dev):rtl9617c_ni_fe_disable(pon->ni_dev);
+  ret=enable?rtl9617c_ni_fe_enable(pon->ni_dev,true):rtl9617c_ni_fe_disable(pon->ni_dev);
  else
   ret=rtl_pon_fe_configure_locked(pon,enable);
  mutex_unlock(&pon->control_lock);

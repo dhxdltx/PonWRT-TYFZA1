@@ -36,12 +36,14 @@ if 'endpoint->receive(endpoint, napi, skb, wifi_forwarded)' not in source:
     common = common.replace('struct napi_struct *,struct sk_buff *,bool', 'struct sk_buff *,bool')
     common = common.replace('struct napi_struct *n,struct sk_buff *s,bool f', 'struct sk_buff *s,bool f')
     common = common.replace('assert(n && n->dev==active->device);', '')
-start = source.index('static void rtl_qm_rx_retire(')
+start = source.index('static void rtl_qm_rx_retire')
 end = source.index('\nssize_t rtl_qm_rx_state(', start)
 if 'dma_sync_single_range_for_cpu' in source:
     common += '\n#define EXPECTED_SYNCS(fault) ((fault)==2?64:128)\n'
 else:
     common += '\n#define EXPECTED_SYNCS(fault) 64\n'
+if 'rx_drop_alloc' in source:
+    common += '#define HAS_DROP_CAUSES\n'
 case = r'''
 int main(void) {
  unsigned cases=0;
@@ -54,7 +56,7 @@ int main(void) {
   rx.wifi[1]=&wifi;rx.lan[0]=&input;kind=mode;active=&rx;
   rx.memory=mmap(NULL,RTL_QM_MEMORY_BYTES,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
   assert(rx.memory!=MAP_FAILED);
-  rx.ring_memory=calloc(1,8192);rx.ni=calloc(1,65536);
+  rx.ring_memory=calloc(1,RX_DATA_OFFSET);rx.ni=calloc(1,65536);
   unsigned char *original=malloc(RTL_QM_MEMORY_BYTES);assert(original);
   for(unsigned epoch=0;epoch<4;epoch++){
    assert(!mprotect(rx.memory,RTL_QM_MEMORY_BYTES,PROT_READ|PROT_WRITE));
@@ -76,6 +78,10 @@ int main(void) {
    assert(rtl_qm_rx_poll(&rx,&napi,64)==64);
    assert(cpu_syncs==EXPECTED_SYNCS(fault)&&consumer==64&&rx.refill.returned==64&&!rx.refill.pending);
    assert(delivered==(fault?0:64));
+#ifdef HAS_DROP_CAUSES
+   assert(rx.rx_drop_alloc==owner.stats.rx_dropped && rx.rx_drop_alloc==(fault==1?(epoch+1)*64:0));
+   assert(!rx.rx_drop_wifi && !rx.rx_drop_source && !rx.rx_drop_lan);
+#endif
    assert(!memcmp(original,rx.memory,RTL_QM_MEMORY_BYTES));
    assert(rtl_qm_rx_poll(&rx,&napi,64)==0&&cpu_syncs==EXPECTED_SYNCS(fault));
    cases++;

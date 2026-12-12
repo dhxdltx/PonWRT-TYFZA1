@@ -118,6 +118,8 @@ int main(void) {
     status[4]=2;pon.mac=status;
     assert(rtl_pon_oam_resize(&pon,32)==0 && live==64);
     pon.oam_endpoint.netdev=pon.oam_devices[0];
+    pon.mac=NULL;rtl_pon_oam_carrier(&pon);assert(!pon.oam_devices[0]->carrier);
+    pon.mac=status;
     pon.traffic_enabled=pon.mpcp_enabled=pon.pdc_configured=pon.puc_configured=true;
     pon.registered=~0U;rtl_pon_oam_carrier(&pon);
     for(unsigned int i=0;i<32;i++) {

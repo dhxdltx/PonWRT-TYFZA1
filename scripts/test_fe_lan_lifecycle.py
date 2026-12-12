@@ -40,6 +40,7 @@ common = r'''
 #include "rtl9617c-wifi-format.h"
 #define BIT(n) (1U<<(n))
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define WRITE_ONCE(field,value) ((field)=(value))
 #define FE_LAN_PORTS 5
 #define FE_LAN_RX_CTRL(p) (0xa5f8+0x90*(p))
 #define lower_32_bits(v) ((unsigned int)(v))
@@ -52,7 +53,8 @@ static void mutex_lock(struct mutex *m){(void)m;}
 static void mutex_unlock(struct mutex *m){(void)m;}
 struct rtl_fe {
  struct mutex lock;struct list_head flows;
- uint64_t dma;bool prepared,enabled;int error;
+ unsigned int *bridge;
+ uint64_t dma;bool prepared,enabled,ni_ready,requested;int error;
  unsigned int saved[64],lan_saved[5],mask_saved[8],classifier_saved[2][7],map_saved[2][4];
  unsigned int wifi_ippb_saved,wifi_ippb,wifi_mask_saved[8],wifi_mask[8];
  unsigned int bridge_mask_saved[6][8],bridge_mask[6][8];
@@ -72,6 +74,9 @@ static void fe_write(void *ctx,unsigned int reg,unsigned int value){
  }
  if(reg==0x38c4 && value==0)assert(!(f->reg[0x351c/4]&BIT(10)));
  if(reg>=0xa5f8 && reg<=0xa838 && !((reg-0xa5f8)%0x90) && ((value>>16)&63)==25){
+  assert(((f->reg[0x3240/4]>>14)&3)==2);
+  assert(((f->reg[0x3244/4]>>2)&3)==2);
+  assert(!(f->mask[1]&BIT(20)) && !(f->wifi_mask[1]&BIT(20)));
   /* Admission follows table bases, cache setup and five output selectors. */
   assert(f->prepared && f->cache_ready && f->reg[0x383c/4]==0x03800000);
   /* Vendor Hash AXI errata must be applied before admitting any LAN. */
@@ -124,17 +129,28 @@ static int fe_access(void *ctx,unsigned int reg,unsigned int value){
 static struct rtl_dq_io fe_io(struct rtl_fe *f){return (struct rtl_dq_io){f,fe_read,fe_write,fe_access};}
 static void fe_collect_ports(struct rtl_fe *f){(void)f;}
 static int fe_delete(struct rtl_fe *f,struct rtl_fe_flow *p){(void)f;(void)p;assert(0);return 0;}
-static void usleep_range(unsigned int a,unsigned int b){assert(a==1000 && b==2000);}
+static struct rtl_fe *ingress;
+static inline void synchronize_net(void){
+ if(!ingress)return;
+ assert(!ingress->enabled && ingress->prepared && ingress->cache_ready);
+ ingress=NULL;
+}
+static inline void fe_bridge_invalidate_pending(unsigned int *epoch){
+ assert(!ingress);if(epoch)(*epoch)++;
+}
+static void usleep_range(unsigned int a,unsigned int b){assert(!ingress && a==1000 && b==2000);}
 '''
 lan_defines = re.search(r'^#define FE_LAN_PORTS[^\n]*\n#define FE_LAN_RX_CTRL[^\n]*', source, re.M)
 if lan_defines:
     common = common.replace('#define FE_LAN_PORTS 5\n#define FE_LAN_RX_CTRL(p) (0xa5f8+0x90*(p))', lan_defines.group())
 test = r'''
 int main(void){
- struct rtl_fe f={.dma=0x03800000,.wifi_ippb=0xa5000004};unsigned int lan[5],old_regs[64],old_mask[8],old_cls[1040][7],old_map[256],old_demux,old_wifi_mask[8];
+ struct rtl_fe f={.dma=0x03800000,.wifi_ippb=0xa5000004,.ni_ready=true};unsigned int lan[5],old_regs[64],old_mask[8],old_cls[1040][7],old_map[256],old_demux,old_wifi_mask[8];
  unsigned int old_bridge_mask[6][8];
  for(unsigned int i=0;i<0x10000/4;i++)f.reg[i]=0x80000000U+i;
  f.reg[0x30a4/4]=0x0001b000U;
+ f.reg[0x3240/4]=0;
+ f.reg[0x3244/4]=0x5000;
  for(unsigned int i=0;i<5;i++)f.reg[(0xa5f8+i*0x90)/4]=lan[i]=0x18100400U|(i<<24);
  for(unsigned int i=0;i<8;i++){f.mask[i]=old_mask[i]=0x55000000+i;f.wifi_mask[i]=old_wifi_mask[i]=0xaa550000+i;}
  for(unsigned int s=0;s<6;s++)for(unsigned int i=0;i<8;i++)
@@ -144,7 +160,8 @@ int main(void){
  for(unsigned int i=0;i<ARRAY_SIZE(fe_registers);i++)old_regs[i]=fe_read(&f,fe_registers[i]);
  old_demux=fe_read(&f,0xa1e0);
  for(unsigned int cycle=0;cycle<3;cycle++){
-  assert(!rtl_fe_enable(&f) && f.enabled && f.prepared);
+  assert(!rtl_fe_enable(&f,false) && f.enabled && f.prepared);
+  assert(fe_read(&f,0x3240)==0x8000 && fe_read(&f,0x3244)==0x5008);
   for(unsigned int row=1024;row<=1028;row+=4){
    assert(((f.cls[row][4]>>26)&7)==7);
    assert(((f.cls[row][4]>>30)|(f.cls[row][5]<<2))%1024==16);
@@ -164,7 +181,7 @@ int main(void){
   for(unsigned int row=0;row<1040;row++)
    if(row!=1024 && row!=1028)assert(!memcmp(f.cls[row],old_cls[row],sizeof(old_cls[row])));
   assert(fe_read(&f,0xa1e0)==(old_demux|0x3ff));
-  unsigned int writes=f.admission_writes;assert(!rtl_fe_enable(&f) && f.admission_writes==writes);
+  unsigned int writes=f.admission_writes;assert(!rtl_fe_enable(&f,false) && f.admission_writes==writes);
   assert(!rtl_fe_disable(&f) && !f.enabled && !f.prepared);
   assert(fe_read(&f,0x30a4)==0x0001b000U);
   assert(f.wifi_ippb==0xa5000004);
@@ -178,38 +195,87 @@ int main(void){
   assert(!f.cam[2][0][0] && !f.cam[8][0][0] && !f.cam[8][1][0]);
  }
  assert(f.admission_writes==15);
- f.fail_mask=1;assert(rtl_fe_enable(&f)==-ETIMEDOUT && !f.enabled && !f.prepared);
+ fe_write(&f,0x3240,0x55aa7fff);
+ fe_write(&f,0x3244,0xa55a5ff7);
+ assert(!rtl_fe_enable(&f,false));
+ assert(fe_read(&f,0x3240)==0x55aabfff && fe_read(&f,0x3244)==0xa55a5ffb);
+ assert(!rtl_fe_disable(&f));
+ assert(fe_read(&f,0x3240)==0x55aa7fff && fe_read(&f,0x3244)==0xa55a5ff7);
+ fe_write(&f,0x3240,0);
+ fe_write(&f,0x3244,0x5000);
+ f.fail_mask=1;assert(rtl_fe_enable(&f,false)==-ETIMEDOUT && !f.enabled && !f.prepared);
  for(unsigned int i=0;i<5;i++)assert(fe_read(&f,0xa5f8+i*0x90)==lan[i]);
  /* Warm parser state can place the PPP protocols at arbitrary CAM rows. */
  f.cam[2][11][0]=0x18864;f.cam[8][5][0]=0x10021;f.cam[8][9][0]=0x10057;
- assert(!rtl_fe_enable(&f));
+ assert(!rtl_fe_enable(&f,false));
  assert(f.ppp_protocol_ids[0]==6 && f.ppp_protocol_ids[1]==10);
  for(unsigned int i=0;i<3;i++)assert(!f.protocol_cam[i].created);
  assert(!rtl_fe_disable(&f));
  assert(f.cam[2][11][0]==0x18864 && f.cam[8][5][0]==0x10021 && f.cam[8][9][0]==0x10057);
  /* Fail a table write during prepare and again during its rollback. */
  f.fail_mask_writes=2;
- assert(rtl_fe_enable(&f)==-ETIMEDOUT && !f.enabled && f.prepared);
+ assert(rtl_fe_enable(&f,false)==-ETIMEDOUT && !f.enabled && f.prepared);
  f.fail_mask_writes=1;
- assert(rtl_fe_enable(&f)==-ETIMEDOUT && !f.enabled && f.prepared);
+ assert(rtl_fe_enable(&f,false)==-ETIMEDOUT && !f.enabled && f.prepared);
  assert(!memcmp(f.saved,old_regs,ARRAY_SIZE(fe_registers)*sizeof(old_regs[0])));
- assert(!rtl_fe_enable(&f) && f.enabled);
+ assert(!rtl_fe_enable(&f,false) && f.enabled);
  assert(!rtl_fe_disable(&f) && !f.prepared);
  for(unsigned int i=0;i<ARRAY_SIZE(fe_registers);i++)assert(fe_read(&f,fe_registers[i])==old_regs[i]);
  /* A failed normal disable has the same unfinished ownership. */
- assert(!rtl_fe_enable(&f));
+ assert(!rtl_fe_enable(&f,false));
  f.fail_mask_writes=1;
  assert(rtl_fe_disable(&f)==-ETIMEDOUT && !f.enabled && f.prepared);
- assert(!rtl_fe_enable(&f));
+ assert(!rtl_fe_enable(&f,false));
  assert(!rtl_fe_disable(&f));
  for(unsigned int i=0;i<ARRAY_SIZE(fe_registers);i++)assert(fe_read(&f,fe_registers[i])==old_regs[i]);
  puts("Five-LAN FE:ordered admission,physical source preservation,direct L2TM output,three exact restore cycles and failed preparation passed");
  puts("FE rollback: failed prepare/disable preserves original snapshots across re-enable and repeated rollback failure");
+#ifdef TEST_NI
+ unsigned int epoch=0;
+ f.bridge=&epoch;
+ assert(!rtl_fe_enable(&f,false));
+ ingress=&f;
+ assert(!rtl_fe_disable(&f) && !ingress && epoch==1);
+ assert(!rtl_fe_disable(&f) && epoch==1);
+ assert(!rtl_fe_set_ni_ready(&f,false));
+ assert(rtl_fe_enable(&f,false)==-EAGAIN && !f.requested && !f.enabled && !f.prepared);
+ assert(!rtl_fe_enable(&f,true) && f.requested && !f.enabled && !f.prepared);
+ assert(!rtl_fe_disable(&f) && !f.requested);
+ assert(!rtl_fe_set_ni_ready(&f,true) && !f.enabled);
+ assert(!rtl_fe_set_ni_ready(&f,false));
+ assert(!rtl_fe_enable(&f,true) && !f.enabled);
+ assert(rtl_fe_enable(&f,false)==-EAGAIN && f.requested && !f.enabled);
+ unsigned int sched=BIT(31)|BIT(15)|BIT(9)|BIT(8)|15;
+ fe_write(&f,0x2300,sched);
+ fe_write(&f,0x2394,0x1234);
+ for(unsigned int cycle=0;cycle<2;cycle++){
+  for(unsigned int port=0;port<5;port++)fe_write(&f,FE_LAN_RX_CTRL(port),lan[port]);
+  assert(!rtl_fe_set_ni_ready(&f,true) && f.enabled && f.prepared);
+  for(unsigned int port=0;port<5;port++)assert(((fe_read(&f,FE_LAN_RX_CTRL(port))>>16)&63)==25);
+  assert(!rtl_fe_set_ni_ready(&f,false) && !f.enabled && f.requested);
+  assert(fe_read(&f,0x2300)==sched && fe_read(&f,0x2394)==0x1234);
+ }
+ f.fail_mask=1;
+ assert(rtl_fe_set_ni_ready(&f,true)==-ETIMEDOUT && !f.enabled && f.requested);
+ assert(!rtl_fe_enable(&f,false) && f.enabled);
+ assert(!rtl_fe_oam_configure(&f));
+ assert(!rtl_fe_disable(&f));
+ assert(fe_read(&f,0x2300)==(sched|BIT(12)) && fe_read(&f,0x2394)==(0xff|(6<<16)));
+ for(unsigned int index=15;index<256;index+=64)assert(f.map[index]==12);
+ assert(!rtl_fe_enable(&f,false) && !rtl_fe_disable(&f));
+ assert(fe_read(&f,0x2300)==(sched|BIT(12)));
+ puts("NI first/last user, deferred FE cancel and retry, LAN routing and OAM scheduler ownership passed");
+#endif
 }
 '''
 functions = ['fe_prepare', 'fe_restore']
 if re.search(r'^static int fe_disable_locked\(', source, re.M):
     functions.append('fe_disable_locked')
+if 'int rtl_fe_set_ni_ready(' in source:
+    functions += ['fe_enable_locked', 'rtl_fe_set_ni_ready', 'rtl_fe_oam_configure']
+    common += '#define TEST_NI\n'
+else:
+    test = test.replace('rtl_fe_enable(&f,false)', 'rtl_fe_enable(&f)')
 functions += ['rtl_fe_enable', 'rtl_fe_disable']
 with tempfile.TemporaryDirectory(dir=root / 'artifacts', prefix='fe-lan-lifecycle-') as work:
     path = Path(work) / 'test.c'

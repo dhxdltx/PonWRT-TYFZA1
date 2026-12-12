@@ -31,7 +31,7 @@ common = common.replace('if(r==0x659c)return producer!=consumer;',
 common = common.replace('assert(consumer<=producer);', '')
 common = common.replace('assert(eq==4&&consumer>id);', 'assert(eq==4);(void)id;')
 common = common.replace('if(!injected++){for(unsigned i=64;i<129;i++)enqueue(i);}', '')
-start = source.index('static void rtl_qm_rx_retire(')
+start = source.index('static void rtl_qm_rx_retire')
 end = source.index('\nssize_t rtl_qm_rx_state(', start)
 case = r'''
 int main(void) {
@@ -44,7 +44,7 @@ int main(void) {
  rx.ni=calloc(1,0x10000);active=&rx;
  /* Stale entries are not republished by a queue-status bit. */
  for(unsigned i=0;i<128;i++)enqueue(i);
- producer=consumer=128;status_pending=true;
+ producer=consumer=RTL_QM_EPP_ENTRIES;status_pending=true;
  int consumed=rtl_qm_rx_poll(&rx,&napi,64);
  if (EXPECT_REPLAY) {
   assert(consumed==64 && delivered==64 && rx.read[0]==512);
@@ -56,7 +56,7 @@ int main(void) {
   assert(rtl_qm_rx_poll(&rx,&napi,64)==1 && delivered==1 && seen[128]);
   assert(rtl_qm_rx_poll(&rx,&napi,64)==0 && delivered==1);
   /* A127-entry published batch crosses the byte-pointer wrap. */
-  producer=consumer=126;rx.read[0]=126*8;
+  producer=consumer=RTL_QM_EPP_ENTRIES-2;rx.read[0]=consumer*RTL_QM_COMMAND_BYTES;
   memset(seen,0,sizeof(seen));delivered=0;
   memset(&rx.refill,0,sizeof(rx.refill));
   for(unsigned i=0;i<127;i++)enqueue(i);

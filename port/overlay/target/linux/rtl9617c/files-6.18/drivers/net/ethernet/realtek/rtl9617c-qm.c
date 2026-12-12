@@ -645,6 +645,7 @@ int rtl_qm_rx_poll(struct rtl_qm_rx *rx, struct napi_struct *napi, int budget)
 				prefetch(rx->memory + offset + RTL_QM_HEADROOM + header + i);
 			skb = napi_alloc_skb(napi, length);
 			if (!skb) {
+				rx->rx_drop_alloc++;
 				dev->stats.rx_dropped++;
 				goto consume;
 			}
@@ -678,6 +679,7 @@ int rtl_qm_rx_poll(struct rtl_qm_rx *rx, struct napi_struct *napi, int budget)
 					endpoint->receive(endpoint, napi, skb, wifi_forwarded);
 					if (begin) rx->wifi_dispatch_ns += ktime_get_ns() - dispatch;
 				} else {
+					rx->rx_drop_wifi++;
 					dev->stats.rx_dropped++;
 					dev_kfree_skb_any(skb);
 				}
@@ -693,6 +695,7 @@ int rtl_qm_rx_poll(struct rtl_qm_rx *rx, struct napi_struct *napi, int budget)
 					endpoint->receive(endpoint, napi, skb, source |
 						(FIELD_GET(GENMASK(26, 18), h0) << 8));
 				else {
+					rx->rx_drop_source++;
 					dev->stats.rx_dropped++;
 					dev_kfree_skb_any(skb);
 				}
@@ -702,6 +705,7 @@ int rtl_qm_rx_poll(struct rtl_qm_rx *rx, struct napi_struct *napi, int budget)
 			rcu_read_lock();
 			input = rcu_dereference(rx->lan[source]);
 			if (!input || !netif_running(input)) {
+				rx->rx_drop_lan++;
 				dev->stats.rx_dropped++;
 				dev_kfree_skb_any(skb);
 				rcu_read_unlock();
@@ -743,7 +747,8 @@ ssize_t rtl_qm_rx_state(struct rtl_qm_rx *rx, char *buf)
 {
 	u32 drop_info = readl(rx->ni + 0x6814);
 	writel(0x82, rx->ni + 0x105c);
-	return sysfs_emit(buf, "memory=%pad rmu=%08x es=%08x status=%08x eqreq=%08x pushrdy=%08x epp=%08x wr0=%u rd0=%u last=%08x/%08x hdra=%08x/%08x monitor=%08x ni_demux=%08x rxcount=%u txcount=%u no_buffer=%u last_no_buffer_EQ=%u VOQ=%u fe_drop=%u lenerr=%u td_global=%08x td_port=%08x td_priority=%08x l3te_control=%08x l3te_packets=%u l3te_tail_drop=%u refill_pending=%u refill_retries=%u refill_returned=%u refill_peak=%u\n",
+	return sysfs_emit(buf, "memory=%pad rmu=%08x es=%08x status=%08x eqreq=%08x pushrdy=%08x epp=%08x wr0=%u rd0=%u last=%08x/%08x hdra=%08x/%08x monitor=%08x ni_demux=%08x rxcount=%u txcount=%u no_buffer=%u last_no_buffer_EQ=%u VOQ=%u fe_drop=%u lenerr=%u td_global=%08x td_port=%08x td_priority=%08x l3te_control=%08x l3te_packets=%u l3te_tail_drop=%u refill_pending=%u refill_retries=%u refill_returned=%u refill_peak=%u "
+		"rx_drop_alloc=%llu rx_drop_wifi=%llu rx_drop_source=%llu rx_drop_lan=%llu\n",
 		&rx->memory_dma, readl(rx->ni + RMU_CTRL), readl(rx->ni + ES_CTRL),
 		readl(rx->ni + 0x6850), readl(rx->ni + 0x6328 + EQ_ID * 4),
 		readl(rx->ni + CPU_READY), readl(rx->ni + 0x659c),
@@ -755,7 +760,9 @@ ssize_t rtl_qm_rx_state(struct rtl_qm_rx *rx, char *buf)
 		readl(rx->ni + 0x6824), readl(rx->ni + 0x2d60), readl(rx->ni + 0x2d64),
 		readl(rx->ni + 0x2d78), readl(rx->ni + 0x9004),
 		readl(rx->ni + 0x9710), readl(rx->ni + 0x971c), READ_ONCE(rx->refill.pending),
-		rx->refill.retries, rx->refill.returned, rx->refill.peak);
+		rx->refill.retries, rx->refill.returned, rx->refill.peak,
+		READ_ONCE(rx->rx_drop_alloc), READ_ONCE(rx->rx_drop_wifi),
+		READ_ONCE(rx->rx_drop_source), READ_ONCE(rx->rx_drop_lan));
 }
 
 ssize_t rtl_qm_deepq_state(struct rtl_qm_rx *rx, char *buf)

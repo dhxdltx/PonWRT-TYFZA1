@@ -1,0 +1,55 @@
+The ingress flowtable bypasses IP receive length validation. Keep Ethernet
+padding out of routed packets and preserve the outer header until decapsulation.
+
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -383,7 +383,7 @@
+ {
+ 	enum flow_offload_tuple_dir dir;
+ 	struct flow_offload *flow;
+-	unsigned int thoff, mtu;
++	unsigned int thoff, mtu, len;
+ 	struct iphdr *iph;
+ 
+ 	dir = tuplehash->tuple.dir;
+@@ -396,4 +396,7 @@
+ 	iph = (struct iphdr *)(skb_network_header(skb) + ctx->offset);
+ 	thoff = (iph->ihl * 4) + ctx->offset;
++	len = skb_is_gso(skb) ? skb->len : ctx->offset + ntohs(iph->tot_len);
++	if (unlikely(len < thoff + ctx->hdrsize || len > skb->len))
++		return 0;
+ 	if (nf_flow_state_check(flow, iph->protocol, skb, thoff))
+ 		return 0;
+@@ -406,5 +409,7 @@
+ 	if (skb_try_make_writable(skb, thoff + ctx->hdrsize))
+ 		return -1;
++	if (unlikely(len < skb->len) && pskb_trim_rcsum(skb, len))
++		return -1;
+ 
+ 	flow_offload_refresh(flow_table, flow, false);
+ 	flow_offload_refresh_bridge(flow, dir, jiffies);
+@@ -673,7 +678,7 @@
+ {
+ 	enum flow_offload_tuple_dir dir;
+ 	struct flow_offload *flow;
+-	unsigned int thoff, mtu;
++	unsigned int thoff, mtu, len;
+ 	struct ipv6hdr *ip6h;
+ 
+ 	dir = tuplehash->tuple.dir;
+@@ -686,4 +691,7 @@
+ 	ip6h = (struct ipv6hdr *)(skb_network_header(skb) + ctx->offset);
+ 	thoff = sizeof(*ip6h) + ctx->offset;
++	len = skb_is_gso(skb) ? skb->len : thoff + ntohs(ip6h->payload_len);
++	if (unlikely(len < thoff + ctx->hdrsize || len > skb->len))
++		return 0;
+ 	if (nf_flow_state_check(flow, ip6h->nexthdr, skb, thoff))
+ 		return 0;
+@@ -696,5 +704,7 @@
+ 	if (skb_try_make_writable(skb, thoff + ctx->hdrsize))
+ 		return -1;
++	if (unlikely(len < skb->len) && pskb_trim_rcsum(skb, len))
++		return -1;
+ 
+ 	flow_offload_refresh(flow_table, flow, false);
+ 	flow_offload_refresh_bridge(flow, dir, jiffies);

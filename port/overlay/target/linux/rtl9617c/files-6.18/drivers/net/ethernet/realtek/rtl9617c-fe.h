@@ -18,7 +18,9 @@ bool rtl_fe_enabled(struct rtl_fe *fe);
 int rtl_fe_flush_port(struct rtl_fe *fe, struct net_device *netdev);
 int rtl_fe_setup_tc(struct rtl_fe *fe, struct net_device *netdev,
                     enum tc_setup_type type, void *data);
-int rtl_fe_enable(struct rtl_fe *fe);
+int rtl_fe_enable(struct rtl_fe *fe, bool allow_defer);
 int rtl_fe_disable(struct rtl_fe *fe);
+int rtl_fe_set_ni_ready(struct rtl_fe *fe, bool ready);
+int rtl_fe_oam_configure(struct rtl_fe *fe);
 ssize_t rtl_fe_state(struct rtl_fe *fe, char *buffer);
 #endif

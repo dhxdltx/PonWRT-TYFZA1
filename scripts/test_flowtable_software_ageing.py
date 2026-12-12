@@ -39,6 +39,7 @@ fdb = (args.kernel / "net/bridge/br_fdb.c").read_text()
 offload = (args.kernel / "net/netfilter/nf_flow_table_offload.c").read_text()
 ip = (args.kernel / "net/netfilter/nf_flow_table_ip.c").read_text()
 model = r'''
+#include <arpa/inet.h>
 #define HZ 1
 #define likely(x) (x)
 #define unlikely(x) (x)
@@ -48,17 +49,25 @@ model = r'''
 static bool nf_flowtable_hw_offload(struct nf_flowtable *t){(void)t;return false;}
 static void nf_flow_offload_add(struct nf_flowtable *t,struct flow_offload *f){(void)t;(void)f;assert(false);}
 struct nf_flowtable_ctx {unsigned offset,hdrsize;};
-struct iphdr {u8 ihl,protocol,ttl;};
-struct ipv6hdr {u8 nexthdr,hop_limit;};
-struct sk_buff {unsigned len,family;struct iphdr ip;struct ipv6hdr ip6;};
+struct iphdr {u8 ihl,protocol,ttl,pad[15];u16 tot_len;};
+struct ipv6hdr {u8 nexthdr,hop_limit,pad[36];u16 payload_len;};
+struct sk_buff {unsigned len,family,encap;bool gso;u8 prefix[8];struct iphdr ip;struct ipv6hdr ip6;};
 static unsigned reject;
 static bool nf_flow_exceeds_mtu(struct sk_buff *s,unsigned mtu){return s->len>mtu;}
-static void *skb_network_header(struct sk_buff *s){return s->family==4?(void *)&s->ip:(void *)&s->ip6;}
+static void *skb_network_header(struct sk_buff *s){
+ return (u8 *)s+(s->family==4?offsetof(struct sk_buff,ip):offsetof(struct sk_buff,ip6))-s->encap;
+}
+static bool skb_is_gso(struct sk_buff *s){return s->gso;}
+static int pskb_trim_rcsum(struct sk_buff *s,unsigned n){
+ assert(n<=s->len);if(reject==5)return -ENOMEM;s->len=n;return 0;
+}
 static int nf_flow_state_check(struct flow_offload *f,u8 p,struct sk_buff *s,unsigned off){(void)f;(void)p;(void)s;(void)off;return reject==2;}
 static bool nf_flow_dst_check(struct flow_offload_tuple *t){(void)t;return reject!=3;}
 static void flow_offload_teardown(struct flow_offload *f){(void)f;}
 static int skb_try_make_writable(struct sk_buff *s,unsigned n){(void)s;(void)n;return reject==4;}
-static void nf_flow_encap_pop(struct sk_buff *s,struct flow_offload_tuple_rhash *t){(void)s;(void)t;}
+static void nf_flow_encap_pop(struct sk_buff *s,struct flow_offload_tuple_rhash *t){
+ (void)t;s->len-=s->encap;s->encap=0;
+}
 static struct iphdr *ip_hdr(struct sk_buff *s){return &s->ip;}
 static struct ipv6hdr *ipv6_hdr(struct sk_buff *s){return &s->ip6;}
 static void nf_flow_nat_ip(struct flow_offload *f,struct sk_buff *s,unsigned off,unsigned d,struct iphdr *h){(void)f;(void)s;(void)off;(void)d;(void)h;}
@@ -80,7 +89,8 @@ int main(void){
   route.tuplehash[!dir].tuple.out.h_dest[5]=1;
   int (*forward)(struct nf_flowtable_ctx *,struct nf_flowtable *,struct flow_offload_tuple_rhash *,struct sk_buff *)=
    family==4?nf_flow_offload_forward:nf_flow_offload_ipv6_forward;
-  struct sk_buff skb={.len=100,.family=family,.ip={.ihl=5,.protocol=6,.ttl=64},.ip6={.nexthdr=6,.hop_limit=64}};
+  struct sk_buff skb={.len=100,.family=family,.ip={.ihl=5,.protocol=6,.ttl=64,.tot_len=htons(100)},
+                      .ip6={.nexthdr=6,.hop_limit=64,.payload_len=htons(60)}};
   present=true;entry=(struct net_bridge_fdb_entry){.updated=1,.used=1,.dst=&bridge_port};reject=0;
   unsigned teardown=0;
   for(jiffies=2;jiffies<=360;jiffies++){
@@ -113,6 +123,24 @@ int main(void){
   route.tuplehash[!dir].tuple.out.bridge_vid=7;
   struct net other={1};ct.net=&other;
   assert(forward(&ctx,&table,&route.tuplehash[dir],&skb)==1);assert(entry.updated==360);
+  ct.net=&net;
+  for(unsigned offset=0;offset<=8;offset+=4)for(unsigned fault=0;fault<5;fault++){
+   unsigned total=family==4?32:52,received=family==4?46:64;
+   unsigned declared=fault==1?total-5:fault==2?received+1:total;
+   ctx.offset=offset;ctx.hdrsize=8;
+   skb=(struct sk_buff){.family=family,.len=received,.encap=offset,.gso=fault==3,
+    .ip={.ihl=5,.protocol=17,.ttl=64,.tot_len=htons(declared)},
+    .ip6={.nexthdr=17,.hop_limit=64,.payload_len=htons(declared-40)}};
+   reject=fault==4?5:0;
+   int result=forward(&ctx,&table,&route.tuplehash[dir],&skb);
+   if(fault==1 || fault==2 || fault==4){
+    assert(result==(fault==4?-1:0) && skb.len==received && skb.encap==offset);
+    assert(skb.ip.ttl==64 && skb.ip6.hop_limit==64);
+   }else{
+    assert(result==1 && !skb.encap && skb.len==(skb.gso?received-offset:total));
+   }
+  }
+  reject=0;
 #endif
  }
 }

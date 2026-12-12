@@ -23,7 +23,7 @@ static bool seen[129];
 static unsigned int test_length, test_header, synced, hints;
 static bool fail_alloc;
 static void prefetch(const void *p) {
- uintptr_t first=(uintptr_t)active->memory+8192+RTL_QM_HEADROOM+test_header;
+ uintptr_t first=(uintptr_t)active->memory+RX_DATA_OFFSET+RTL_QM_HEADROOM+test_header;
  assert(synced>=round_up(test_header+test_length,L1_CACHE_BYTES));
  assert((uintptr_t)p==first+hints*L1_CACHE_BYTES);
  assert((uintptr_t)p>=first && (uintptr_t)p<first+test_length);
@@ -42,11 +42,11 @@ common = common[:a] + r'''
 static void received(struct sk_buff *s){
  unsigned skip=kind==0?14:0;
  assert(s->len==test_length-skip);
- assert(!memcmp(s->data,active->memory+8192+RTL_QM_HEADROOM+test_header+skip,s->len));
+ assert(!memcmp(s->data,active->memory+RX_DATA_OFFSET+RTL_QM_HEADROOM+test_header+skip,s->len));
  memset(s->data,0xcc,s->len);delivered++;free(s);
 }
 ''' + common[b:]
-start = source.index('static void rtl_qm_rx_retire(')
+start = source.index('static void rtl_qm_rx_retire')
 end = source.index('\nssize_t rtl_qm_rx_state(', start)
 if 'dma_sync_single_range_for_cpu' in source:
     common += '\n#define EXPECTED_SYNC(valid) ((valid)?round_up(test_header+test_length,L1_CACHE_BYTES):L1_CACHE_BYTES)\n'
@@ -61,19 +61,19 @@ for(unsigned mode=0;mode<4;mode++)for(unsigned si=0;si<ARRAY_SIZE(sizes);si++)fo
  struct rtl_qm_rx rx={.memory_dma=0x04000000,.device=&owner,.pon=&pon};rx.wifi[1]=&wifi;rx.lan[0]=&input;
  kind=mode==3?0:mode;test_length=sizes[si];test_header=(mode==1||mode==3)?16:8;
  rx.memory=mmap(NULL,RTL_QM_MEMORY_BYTES,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);assert(rx.memory!=MAP_FAILED);
- rx.ring_memory=calloc(1,8192);rx.ni=calloc(1,65536);active=&rx;
+ rx.ring_memory=calloc(1,RX_DATA_OFFSET);rx.ni=calloc(1,65536);active=&rx;
  producer=consumer=delivered=injected=synced=hints=0;fail_alloc=fault==1;
  enqueue(0);u32 h0=mode==3?BIT(31):mode==2?5U<<18:0;
  u32 h1=(test_length+(mode==3?8:0))<<15|(mode==2?7U<<9:0);
- put(__builtin_bswap32(h0),rx.memory+8192+RTL_QM_HEADROOM);put(__builtin_bswap32(h1),rx.memory+8192+RTL_QM_HEADROOM+4);
- if(mode==3)put(__builtin_bswap32(15U<<8),rx.memory+8192+RTL_QM_HEADROOM+12);
- u8 *data=rx.memory+8192+RTL_QM_HEADROOM+test_header;
+ put(__builtin_bswap32(h0),rx.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM);put(__builtin_bswap32(h1),rx.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM+4);
+ if(mode==3)put(__builtin_bswap32(15U<<8),rx.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM+12);
+ u8 *data=rx.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM+test_header;
  for(unsigned i=0;i<test_length;i++)data[i]=i*37;
  data[0]=2;data[12]=8;data[13]=0;
  if(mode==1)put(1U<<14|(test_length+16),rx.ring_memory+4);
  if(fault==2)put(get_unaligned_le32(rx.ring_memory)&~BIT(4),rx.ring_memory);
  if(fault==3)put(0,rx.ring_memory);
- if(fault==4){put(__builtin_bswap32((test_header==16?BIT(31):0)),rx.memory+8192+RTL_QM_HEADROOM);put(__builtin_bswap32(1U<<15),rx.memory+8192+RTL_QM_HEADROOM+4);put(0,rx.ring_memory+4);}
+ if(fault==4){put(__builtin_bswap32((test_header==16?BIT(31):0)),rx.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM);put(__builtin_bswap32(1U<<15),rx.memory+RX_DATA_OFFSET+RTL_QM_HEADROOM+4);put(0,rx.ring_memory+4);}
  assert(!mprotect(rx.memory,RTL_QM_MEMORY_BYTES,PROT_READ));
  bool valid=fault<2&&test_length<=RTL_QM_DATA_BYTES-test_header;
  assert(rtl_qm_rx_poll(&rx,&napi,64)==1&&consumer==1);

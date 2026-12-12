@@ -179,6 +179,7 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	const struct firmware *fw;
 	const struct rtl_pon_mode_configuration *configuration = &rtl_pon_modes[mode];
 	bool epon = rtl_pon_mode_is_epon(mode);
+	u32 power;
 	int ret;
 
 	lockdep_assert_held(&pon->control_lock);
@@ -220,12 +221,17 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	else
 		rtl_pon_update(pon->gpon_control, BIT(8) | BIT(9),
 			mode == RTL_PON_GPON ? 0 : BIT(9) | (mode == RTL_PON_XGSPON ? BIT(8) : 0));
+	power = readl(pon->serdes_init) & PSDS_POWER;
 	rtl_pon_update(pon->serdes_init, PSDS_POWER, 0);
 	msleep(1);
 	rtl_pon_update(pon->control, PSDS_CSR_RESET_N, 0);
 	msleep(1);
 	rtl_pon_update(pon->control, PSDS_CSR_RESET_N, PSDS_CSR_RESET_N);
 	msleep(100);
+	if (!(readl(pon->control) & PSDS_CSR_RESET_N)) {
+		ret = -EIO;
+		goto unlock;
+	}
 	rtl_pon_update(pon->mac + PSDS_MODE, GENMASK(10, 0), configuration->sds_mode);
 	udelay(10);
 	rtl_pon_profile_load(pon, fw);
@@ -253,6 +259,8 @@ int rtl_pon_serdes_configure_locked(struct rtl9617c_pon *pon, enum rtl_pon_mode 
 	dev_info(pon->dev, "%s SerDes: %u profile writes, status=%08x\n",
 		 rtl_pon_mode_name(mode), pon->profile_rows, pon->serdes_status);
 unlock:
+	if (ret)
+		rtl_pon_update(pon->serdes_init, PSDS_POWER, power);
 	pon->serdes_error = ret;
 	mutex_unlock(&pon->lock);
 release:
@@ -262,8 +270,12 @@ release:
 
 ssize_t rtl_pon_serdes_state(struct rtl9617c_pon *pon, char *buf)
 {
-	u32 status = readl(pon->mac + PSDS_STATUS);
+	u32 status;
 
+	if (!(readl(pon->control) & PSDS_CSR_RESET_N))
+		return sysfs_emit(buf, "mode=%s configured=0 error=%d state=reset\n",
+				  rtl_pon_mode_name(pon->mode), pon->serdes_error);
+	status = readl(pon->mac + PSDS_STATUS);
 	return sysfs_emit(buf,
 		"mode=%s configured=%u profile_rows=%u error=%d sync_result=%d status=%08x rx_los=%u rx_clock=%u tx_clock=%u mpcp_clock=%u ber_notify=%u gearbox_ready=%u mode_reg=%08x gearbox_reg=%08x init_reg=%08x\n",
 		rtl_pon_mode_name(pon->mode), pon->serdes_configured, pon->profile_rows,
@@ -280,6 +292,8 @@ ssize_t rtl_pon_serdes_registers(struct rtl9617c_pon *pon, char *buf)
 	u32 status;
 	int ret;
 
+	if (!(readl(pon->control) & PSDS_CSR_RESET_N))
+		return -EAGAIN;
 	for (i = 0; i < ARRAY_SIZE(addresses); i++) {
 		writel(BIT(31) | addresses[i], pon->mac + PSDS_ACCESS);
 		ret = readl_poll_timeout(pon->mac + PSDS_ACCESS, status, !(status & BIT(31)), 1, 10000);
