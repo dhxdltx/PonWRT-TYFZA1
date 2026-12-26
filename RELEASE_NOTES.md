@@ -1,4 +1,4 @@
-## v0.9.5-beta
+## v0.9.5-beta-cfw
 
 ### 2.4 GHz Wi-Fi
 
