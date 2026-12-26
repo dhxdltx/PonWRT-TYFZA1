@@ -34,5 +34,9 @@
   "luci_theme_argon": {
     "url": "https://github.com/jerrykuku/luci-theme-argon.git",
     "commit": "539e3e1db56b2348c3655615540e45638b797c73"
+  },
+  "luci_app_antifraud": {
+    "url": "https://github.com/dhxdltx/luci-app-antifraud.git",
+    "commit": "cd53eaa20051c30b10063a94045ad699f55b1588"
   }
 }

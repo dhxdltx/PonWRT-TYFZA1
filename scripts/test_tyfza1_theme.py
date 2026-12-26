@@ -69,8 +69,18 @@ else: sys.exit(2)
     subprocess.run(["git", "-C", str(upstream), "add", "Makefile"], check=True)
     subprocess.run(["git", "-C", str(upstream), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
     revision = subprocess.check_output(["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True).strip()
+    antifraud = work / "antifraud-upstream"
+    antifraud.mkdir()
+    (antifraud / "Makefile").write_text("# antifraud fixture package\n")
+    subprocess.run(["git", "init", "-q", str(antifraud)], check=True)
+    subprocess.run(["git", "-C", str(antifraud), "add", "Makefile"], check=True)
+    subprocess.run(["git", "-C", str(antifraud), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
+    antifraud_revision = subprocess.check_output(["git", "-C", str(antifraud), "rev-parse", "HEAD"], text=True).strip()
     (project / "port").mkdir()
-    (project / "port/sources.lock.json").write_text(json.dumps({"luci_theme_argon": {"url": str(upstream), "commit": revision}}))
+    (project / "port/sources.lock.json").write_text(json.dumps({
+        "luci_theme_argon": {"url": str(upstream), "commit": revision},
+        "luci_app_antifraud": {"url": str(antifraud), "commit": antifraud_revision},
+    }))
     (project / "port/scripts").mkdir()
     shutil.copy2(root / "port/scripts/apply-luci-patches.sh", project / "port/scripts/apply-luci-patches.sh")
     shutil.copytree(root / "port/luci-patches", project / "port/luci-patches")
@@ -136,10 +146,16 @@ start_service
     assert config.count("CONFIG_LUCI_LANG_zh_Hans=y") == 1
     assert "# CONFIG_LUCI_LANG_zh_Hans is not set" not in config
     assert "CONFIG_PACKAGE_keep_me=y" in config
-    assert "update packages luci\n" in (tree / "feed-calls").read_text()
+    feed_calls = (tree / "feed-calls").read_text()
+    assert "update packages luci squishybird pkg_installer\n" in feed_calls
+    assert "install -p squishybird luci-app-squishybird\n" in feed_calls
+    assert "install -p pkg_installer luci-app-pkg-installer pkg-installer pkg-installer-apk\n" in feed_calls
     assert (tree / "package/luci-theme-argon").is_symlink()
     assert (tree / "package/luci-theme-argon/Makefile").read_text() == "# fixture package\n"
     assert subprocess.check_output(["git", "-C", str(tree / "feeds/luci-theme-argon"), "rev-parse", "HEAD"], text=True).strip() == revision
+    assert (tree / "package/luci-app-antifraud").is_symlink()
+    assert (tree / "package/luci-app-antifraud/Makefile").read_text() == "# antifraud fixture package\n"
+    assert subprocess.check_output(["git", "-C", str(tree / "feeds/luci-app-antifraud"), "rev-parse", "HEAD"], text=True).strip() == antifraud_revision
     (tree / "package/luci-theme-argon/Makefile").write_text("# user edit\n")
     assert subprocess.run(["sh", str(project / "scripts/prepare_luci_feeds.sh"), str(tree)], capture_output=True).returncode == 1
     assert (tree / "package/luci-theme-argon/Makefile").read_text() == "# user edit\n"

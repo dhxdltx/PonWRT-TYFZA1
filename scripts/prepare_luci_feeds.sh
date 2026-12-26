@@ -10,28 +10,35 @@ cd "$TREE"
 if [ -n "${TYFZA1_PROXY:-}" ]; then
     export http_proxy=$TYFZA1_PROXY https_proxy=$TYFZA1_PROXY
 fi
-# Argon is a single-package repository, not a feed containing package folders.
-# Its directory must also be named luci-theme-argon for luci.mk to name the package.
-ARGON="$TREE/feeds/luci-theme-argon"
-set -- $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["luci_theme_argon"]; print(s["url"],s["commit"])' "$P/port/sources.lock.json")
-mkdir -p "$TREE/feeds" "$TREE/package"
-if [ ! -d "$ARGON/.git" ]; then
-    git init "$ARGON"
-fi
-if ! git -C "$ARGON" diff --quiet || ! git -C "$ARGON" diff --cached --quiet; then
-    echo "Argon checkout has local changes; refusing to replace them" >&2
-    exit 1
-fi
-if [ "$(git -C "$ARGON" rev-parse --verify HEAD 2>/dev/null || true)" != "$2" ]; then
-    git -C "$ARGON" fetch --depth=1 "$1" "$2"
-    git -C "$ARGON" checkout --detach "$2"
-fi
-if [ -e "$TREE/package/luci-theme-argon" ] && [ ! -L "$TREE/package/luci-theme-argon" ]; then
-    echo "package/luci-theme-argon already exists and is not a managed symlink" >&2
-    exit 1
-fi
-ln -sfn "$ARGON" "$TREE/package/luci-theme-argon"
-./scripts/feeds update packages luci
+# Single-package repositories are not feeds containing package folders.
+# Their checkout directory must match the package name for luci.mk to name the package.
+checkout_standalone_package() {
+    key=$1
+    name=$2
+    checkout="$TREE/feeds/$name"
+    link="$TREE/package/$name"
+    set -- $(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))[sys.argv[2]]; print(s["url"],s["commit"])' "$P/port/sources.lock.json" "$key")
+    mkdir -p "$TREE/feeds" "$TREE/package"
+    if [ ! -d "$checkout/.git" ]; then
+        git init "$checkout"
+    fi
+    if ! git -C "$checkout" diff --quiet || ! git -C "$checkout" diff --cached --quiet; then
+        echo "$name checkout has local changes; refusing to replace them" >&2
+        exit 1
+    fi
+    if [ "$(git -C "$checkout" rev-parse --verify HEAD 2>/dev/null || true)" != "$2" ]; then
+        git -C "$checkout" fetch --depth=1 "$1" "$2"
+        git -C "$checkout" checkout --detach "$2"
+    fi
+    if [ -e "$link" ] && [ ! -L "$link" ]; then
+        echo "package/$name already exists and is not a managed symlink" >&2
+        exit 1
+    fi
+    ln -sfn "$checkout" "$link"
+}
+checkout_standalone_package luci_theme_argon luci-theme-argon
+checkout_standalone_package luci_app_antifraud luci-app-antifraud
+./scripts/feeds update packages luci squishybird pkg_installer
 cp "$P/port/host-patches/190-ttyd-foreign-uv-loop.patch" feeds/packages/utils/ttyd/patches/
 for change in 191-ttyd-package-defaults.patch 194-samba4-share-defaults.patch \
     195-openvswitch-crc32c.patch 196-batman-native-cfg80211.patch; do
@@ -44,6 +51,8 @@ sh "$P/port/scripts/apply-luci-patches.sh" "$TREE"
 printf '%s\n' "$PACKAGES" | xargs ./scripts/feeds install cgi-io luasrcdiet luci
 
 ./scripts/feeds install -p istore luci-app-store
+./scripts/feeds install -p squishybird luci-app-squishybird
+./scripts/feeds install -p pkg_installer luci-app-pkg-installer pkg-installer pkg-installer-apk
 # Existing build trees retain .config; select the new default there as well.
 sed -i '/^CONFIG_PACKAGE_luci-theme-argon=/d; /^# CONFIG_PACKAGE_luci-theme-argon is not set$/d; /^CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=/d; /^# CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn is not set$/d' .config
 printf '%s\n' 'CONFIG_PACKAGE_luci-theme-argon=y' 'CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y' >> .config
